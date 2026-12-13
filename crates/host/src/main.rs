@@ -1,13 +1,14 @@
 //! AndroScreen PC host.
 //!
-//! Milestone 1: mirror one PC monitor to an Android phone over USB (via
-//! `adb reverse`) or Wi-Fi. Touch events from the phone are received and
-//! logged; injecting them into Windows comes in milestone 2.
+//! Mirrors one PC monitor to an Android phone over USB (via `adb reverse`)
+//! or Wi-Fi, and turns touches and pen input on the phone into real Windows
+//! touch and pen input on that monitor.
 
 mod adb;
 mod capture;
 mod convert;
 mod encoder;
+mod input;
 mod server;
 
 use anyhow::Result;
@@ -65,6 +66,10 @@ pub struct Args {
     /// Run `adb reverse` so a USB-connected phone can reach this PC.
     #[arg(long)]
     pub adb: bool,
+
+    /// View only: ignore touches and pen input from the phone.
+    #[arg(long)]
+    pub no_input: bool,
 
     /// Path to adb, if it is not on PATH.
     #[arg(long, default_value = "adb")]

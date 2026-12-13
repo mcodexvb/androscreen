@@ -8,6 +8,7 @@
 
 use super::FrameSource;
 use crate::convert::BgraFrame;
+use crate::input::Rect;
 use anyhow::{anyhow, bail, Context, Result};
 use std::time::Duration;
 use windows::core::Interface;
@@ -104,6 +105,7 @@ pub struct DesktopDuplication {
     staging: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
+    rect: Rect,
     buf: Vec<u8>,
     has_frame: bool,
 }
@@ -146,6 +148,12 @@ impl DesktopDuplication {
             staging: None,
             width,
             height,
+            rect: Rect {
+                left: r.left,
+                top: r.top,
+                width: width as i32,
+                height: height as i32,
+            },
             buf: vec![0; (width * height * 4) as usize],
             has_frame: false,
         })
@@ -210,6 +218,10 @@ fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputD
 impl FrameSource for DesktopDuplication {
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn desktop_rect(&self) -> Option<Rect> {
+        Some(self.rect)
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<BgraFrame<'_>>> {

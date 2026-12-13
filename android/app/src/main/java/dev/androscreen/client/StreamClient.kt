@@ -51,8 +51,8 @@ class StreamClient(
         sender.shutdownNow()
     }
 
-    fun sendTouch(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float) {
-        send(Protocol.TOUCH, Protocol.touch(action, pointerId, x, y, pressure))
+    fun sendTouch(action: Int, pointerId: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float) {
+        send(Protocol.TOUCH, Protocol.touch(action, pointerId, tool, buttons, x, y, pressure))
     }
 
     private fun send(type: Int, payload: ByteArray) {
