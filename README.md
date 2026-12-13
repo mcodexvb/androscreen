@@ -227,6 +227,28 @@ and sends AAC at 128 kbit/s; the tablet drops sound that falls behind so it
 stays in step with the picture. The setting is remembered. The PC keeps
 playing through its own speakers too; mute them on the PC if you like.
 
+### Privacy mode
+
+Quick menu > **Privacy mode** turns the PC's own monitors black while the
+tablet keeps showing and controlling the desktop (the black windows are left
+out of the screen capture; needs Windows 10 2004 or newer). It ends when you
+turn it off, disconnect, or someone at the PC presses **Ctrl+Alt+P**. It is
+refused when the PC only allows viewing.
+
+### What a tablet may do
+
+In the PC app (Display tab) you choose whether the tablet may control the PC,
+share the clipboard, send files, and play the PC's sound. The switches apply
+right away, also in the middle of a session (`--no-input`, `--no-clipboard`,
+`--no-files`, `--no-sound` on the command line).
+
+### Wake the PC
+
+After connecting once, the tablet knows the PC's network card addresses and
+shows **Wake <PC>** under "Last used". It sends a Wake-on-LAN packet on the
+local network. The PC needs Wake-on-LAN turned on in its firmware and network
+card settings; most PCs only wake this way over a network cable.
+
 ### Tablet camera and microphone for PC apps
 
 Open the menu on the tablet and tap **Share > Camera to PC** or **Mic to PC**.

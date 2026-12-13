@@ -88,6 +88,9 @@ class StreamClient(
 
     @Volatile private var pcSound: PcSoundPlayer? = null
 
+    /** Blank the PC's own monitors (or show them again). */
+    fun sendPrivacy(on: Boolean) = send(Protocol.PRIVACY, byteArrayOf(if (on) 1 else 0))
+
     /** Ask the PC for its sound (or to stop sending it). */
     fun sendPcSound(on: Boolean) {
         if (!on) { pcSound?.stop(); pcSound = null }
@@ -301,6 +304,11 @@ class StreamClient(
                         listener.onDisplays(List(arr.length()) { arr.getString(it) }, o.optInt("current", 0))
                     }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
+                    Protocol.WAKE_INFO -> {
+                        val a = JSONObject(String(frame.payload, Charsets.UTF_8)).optJSONArray("macs")
+                        val macs = List(a?.length() ?: 0) { a!!.getString(it) }.filter { Wake.parseMac(it) != null }
+                        peerFingerprint?.let { fp -> if (macs.isNotEmpty()) Settings(context).setWakeMacs(fp, macs) }
+                    }
                     Protocol.PC_AUDIO_CONFIG -> {
                         val o = JSONObject(String(frame.payload, Charsets.UTF_8))
                         val a = o.optJSONArray("asc")

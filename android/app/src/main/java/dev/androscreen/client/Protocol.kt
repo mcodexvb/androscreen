@@ -60,6 +60,10 @@ object Protocol {
     const val PC_AUDIO_CONFIG: Int = 0x87
     /** PC -> tablet: pts u64 (µs), then one raw AAC frame. */
     const val PC_AUDIO: Int = 0x88
+    /** Tablet -> PC, 1 byte: 1 = blank the PC's own monitors (privacy mode), 0 = show them. */
+    const val PRIVACY: Int = 0x89
+    /** PC -> tablet, JSON {macs}: the PC's network card addresses, for Wake-on-LAN. */
+    const val WAKE_INFO: Int = 0x8A
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

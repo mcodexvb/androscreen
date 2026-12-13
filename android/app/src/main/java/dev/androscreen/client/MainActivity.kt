@@ -346,6 +346,9 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("PC sound", { Session.pcSoundOn }) {
                     Session.setPcSound(!Session.pcSoundOn)
                 },
+                QuickMenu.Item("Privacy mode", { Session.privacyOn }) {
+                    Session.setPrivacy(!Session.privacyOn)
+                },
             ) + (if (Session.cameraOn) listOf(
                 QuickMenu.Item(if (Session.cameraFront) "Use back camera" else "Use front camera") {
                     Session.startCamera(!Session.cameraFront)
@@ -798,6 +801,18 @@ class MainActivity : Activity(), Session.Ui {
         lastPcBox.addView(label("Last used", 13f).apply { typeface = Typeface.DEFAULT_BOLD })
         lastPcBox.addView(button("Connect to ${last.name}", ACCENT) { connectLast(last) },
             spaced(top = 4f))
+        val macs = last.fingerprint?.let { settings.wakeMacs(it) }.orEmpty()
+        if (macs.isNotEmpty()) {
+            lastPcBox.addView(button("Wake ${last.name}") {
+                Thread {
+                    val n = Wake.send(applicationContext, macs)
+                    runOnUiThread {
+                        Session.toast(if (n > 0) "Wake-up sent to ${last.name}. Give it a few seconds, then connect."
+                            else "Couldn't send the wake-up. Is the tablet on the PC's network?")
+                    }
+                }.start()
+            }, spaced(top = 4f))
+        }
     }
 
     // --- state ---

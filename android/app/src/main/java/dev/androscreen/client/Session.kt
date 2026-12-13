@@ -85,6 +85,17 @@ object Session {
     /** The PC's sound plays on the tablet (remembered for next time). */
     val pcSoundOn: Boolean get() = settings.pcSound
 
+    /** The PC's own screen is blanked (this session only). */
+    var privacyOn = false
+        private set
+
+    fun setPrivacy(on: Boolean) {
+        val c = client ?: return
+        privacyOn = on
+        c.sendPrivacy(on)
+        ui?.onStateChanged()
+    }
+
     fun setPcSound(on: Boolean) {
         settings.pcSound = on
         client?.sendPcSound(on)
@@ -149,6 +160,7 @@ object Session {
         stopCapture()
         main.removeCallbacks(retry)
         target = null
+        privacyOn = false
         val c = client
         client = null
         c?.stop()
@@ -305,6 +317,8 @@ object Session {
         }
         if (state != State.STREAMING) {
             if (settings.pcSound) c?.sendPcSound(true)
+            // A reconnect brings privacy mode back; a new session starts without it.
+            if (privacyOn) c?.sendPrivacy(true)
             setState(State.STREAMING)
         }
         ui?.onVideoSize(width, height)
@@ -336,6 +350,7 @@ object Session {
             }
         }
         target = null
+        privacyOn = false
         message = reason
         setState(State.IDLE)
         ConnectionService.stop(app)

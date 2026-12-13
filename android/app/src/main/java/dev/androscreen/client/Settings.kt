@@ -82,6 +82,13 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("adapt_to_app", true)
         set(v) = prefs.edit().putBoolean("adapt_to_app", v).apply()
 
+    /** A paired PC's network card addresses, for Wake-on-LAN. */
+    fun wakeMacs(fingerprint: String): List<String> =
+        prefs.getString("wake_$fingerprint", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
+
+    fun setWakeMacs(fingerprint: String, macs: List<String>) =
+        prefs.edit().putString("wake_$fingerprint", macs.take(4).joinToString(",")).apply()
+
     /** Play the PC's sound on the tablet. */
     var pcSound: Boolean
         get() = prefs.getBoolean("pc_sound", false)

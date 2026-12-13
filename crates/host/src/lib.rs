@@ -18,10 +18,12 @@ mod input;
 mod internet;
 mod media;
 mod pcaudio;
+mod privacy;
 pub mod server;
 pub mod service;
 pub mod share;
 mod tls;
+mod wake;
 
 pub use capture::list_displays;
 pub use rustls::ServerConfig as TlsServerConfig;

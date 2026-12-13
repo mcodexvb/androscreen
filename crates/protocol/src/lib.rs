@@ -124,6 +124,10 @@ pub mod msg_type {
     pub const PC_AUDIO_CONFIG: u8 = 0x87;
     /// Host -> client: pts u64 BE (µs), then one raw AAC frame.
     pub const PC_AUDIO: u8 = 0x88;
+    /// Client -> host, 1 byte: 1 = blank the PC's own monitors (privacy mode), 0 = show them.
+    pub const PRIVACY: u8 = 0x89;
+    /// Host -> client, JSON [`super::WakeInfo`]: how to wake this PC later.
+    pub const WAKE_INFO: u8 = 0x8A;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -640,6 +644,13 @@ pub struct AppContext {
     pub slideshow: bool,
 }
 
+/// The PC's network card addresses, for Wake-on-LAN.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WakeInfo {
+    /// "aa:bb:cc:dd:ee:ff", wired cards first.
+    pub macs: Vec<String>,
+}
+
 /// Format of the PC's sound sent to the tablet.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AudioConfig {
@@ -738,6 +749,8 @@ pub enum Message {
         pts_us: u64,
         data: Vec<u8>,
     },
+    Privacy(bool),
+    WakeInfo(WakeInfo),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -808,6 +821,8 @@ impl Message {
                 p.extend_from_slice(data);
                 (PC_AUDIO, p)
             }
+            Message::Privacy(on) => (PRIVACY, vec![*on as u8]),
+            Message::WakeInfo(w) => (WAKE_INFO, serde_json::to_vec(w).map_err(io::Error::other)?),
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -905,6 +920,8 @@ impl Message {
                     data: payload[8..].to_vec(),
                 }
             }
+            WAKE_INFO => Message::WakeInfo(serde_json::from_slice(payload).map_err(json_err)?),
+            PRIVACY => Message::Privacy(payload.first().is_some_and(|&b| b != 0)),
             INK => match InkEvent::decode(payload) {
                 Ok(e) => Message::Ink(e),
                 Err(_) => Message::Unknown(INK),
@@ -1059,6 +1076,10 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             asc: vec![0x11, 0x90],
+        }));
+        roundtrip(Message::Privacy(true));
+        roundtrip(Message::WakeInfo(WakeInfo {
+            macs: vec!["00:1a:2b:3c:4d:5e".into()],
         }));
         roundtrip(Message::PcAudio {
             pts_us: 21_333,

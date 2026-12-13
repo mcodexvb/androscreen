@@ -352,6 +352,14 @@ fn serve(
         })
     };
     ctl.streaming.store(true, Ordering::SeqCst);
+    // So the tablet can wake this PC later (Wake-on-LAN).
+    let macs = crate::wake::macs();
+    if !macs.is_empty() {
+        write_message(
+            &mut writer,
+            &Message::WakeInfo(androscreen_protocol::WakeInfo { macs }),
+        )?;
+    }
     let can_switch = virtual_monitor.is_none() && args.source == crate::SourceKind::Screen;
     if can_switch {
         if let Ok(names) = capture::list_displays() {
@@ -699,6 +707,8 @@ fn read_loop(
             })
             .send(ev)
     };
+    // The PC's monitors blanked, while the tablet wants it.
+    let mut privacy: Option<crate::privacy::Privacy> = None;
     // The PC's sound, while the tablet wants it.
     let mut pc_audio: Option<crate::pcaudio::PcAudio> = None;
     let audio_tx = std::sync::Mutex::new(tx.clone());
@@ -819,6 +829,24 @@ fn read_loop(
                 media(crate::media::MediaEvent::MicState(s));
                 continue;
             }
+            Message::Privacy(false) => {
+                privacy = None;
+                continue;
+            }
+            Message::Privacy(true) if privacy.as_ref().is_some_and(|p| p.is_on()) => continue,
+            Message::Privacy(true) if !perms.control() => {
+                Incoming::Notice("This PC is view only, so privacy mode is off.".into())
+            }
+            Message::Privacy(true) => match crate::privacy::Privacy::start() {
+                Ok(p) => {
+                    privacy = Some(p);
+                    Incoming::Notice(
+                        "Privacy mode: the PC's own screen is black until you turn it off or disconnect."
+                            .into(),
+                    )
+                }
+                Err(e) => Incoming::Notice(format!("Privacy mode didn't start: {e}")),
+            },
             Message::PcAudioState(s) => {
                 if s.on && !perms.sound() {
                     pc_audio = None;
