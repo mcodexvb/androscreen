@@ -363,11 +363,20 @@ fn stream_loop<W: Write>(
     while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
 
+        let mut answered = false;
         for ev in rx.try_iter() {
             match ev {
-                Incoming::Ping(t) => write_message(writer, &Message::Pong(t))?,
+                Incoming::Ping(t) => {
+                    write_message(writer, &Message::Pong(t))?;
+                    answered = true;
+                }
                 Incoming::KeyframeRequest => encoder.force_keyframe(),
             }
+        }
+        // Send pongs right away. Without this they waited in the buffer for the
+        // next video frame, which on a still screen is up to a second later.
+        if answered {
+            writer.flush()?;
         }
 
         let fresh = match source.next_frame(interval)? {
