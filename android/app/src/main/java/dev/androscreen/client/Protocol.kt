@@ -40,6 +40,7 @@ object Protocol {
     const val FILE_CHUNK = 128 * 1024
     const val DISPLAYS: Int = 0x77
     const val SELECT_DISPLAY: Int = 0x78
+    const val INK: Int = 0x79
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60
@@ -156,6 +157,26 @@ object Protocol {
             .putFloat(x)
             .putFloat(y)
             .putFloat(amount)
+            .array()
+
+    const val INK_BEGIN = 0
+    const val INK_POINT = 1
+    const val INK_END = 2
+    const val INK_UNDO = 3
+    const val INK_CLEAR = 4
+
+    /** [color] is ARGB; [width] is a fraction of the video's width; x, y are 0..1. */
+    fun ink(kind: Int, color: Int, width: Float, x: Float, y: Float): ByteArray =
+        ByteBuffer.allocate(20)
+            .put(kind.toByte())
+            .put((color shr 16).toByte())
+            .put((color shr 8).toByte())
+            .put(color.toByte())
+            .put((color ushr 24).toByte())
+            .put(0).put(0).put(0)
+            .putFloat(width)
+            .putFloat(x)
+            .putFloat(y)
             .array()
 
     fun u64(value: Long): ByteArray = ByteBuffer.allocate(8).putLong(value).array()

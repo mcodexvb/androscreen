@@ -76,6 +76,9 @@ class MainActivity : Activity(), Session.Ui {
     private var penTool = Presenter.PenTool.LASER
     private var presentStart = 0L
     private var penPressing = false
+    private var inkColor = Presenter.INK_COLORS[0]
+    private var inking = false
+    private lateinit var colorButton: Button
     private var swipeX = 0f
     private var swipeY = 0f
     private var swipeTime = 0L
@@ -430,7 +433,16 @@ class MainActivity : Activity(), Session.Ui {
         add("From here") { startShow(fromHere = true) }
         add("Black") { Session.client?.sendShortcut(0, 'B'.code) }
         for (t in Presenter.PenTool.entries) toolButtons[t] = add(t.label) { setPenTool(t) }
-        add("Erase ink") { Session.client?.sendShortcut(0, 'E'.code) }
+        colorButton = add("Colour") {
+            val i = Presenter.INK_COLORS.indexOf(inkColor)
+            inkColor = Presenter.INK_COLORS[(i + 1) % Presenter.INK_COLORS.size]
+            markTool()
+        }
+        add("Undo ink") { Session.client?.sendInk(Protocol.INK_UNDO) }
+        add("Erase ink") {
+            Session.client?.sendShortcut(0, 'E'.code)
+            Session.client?.sendInk(Protocol.INK_CLEAR)
+        }
         timerText = label("0:00", 18f, Color.WHITE).apply {
             setPadding(px(12f), 0, px(12f), 0)
             setOnClickListener { presentStart = android.os.SystemClock.elapsedRealtime(); tick.run() }
@@ -461,6 +473,8 @@ class MainActivity : Activity(), Session.Ui {
         } else {
             releasePen()
             handler.removeCallbacks(tick)
+            // Ink over the PC's screen goes away with the presenter bar.
+            Session.client?.sendInk(Protocol.INK_CLEAR)
         }
         presentBar.visibility = if (on && !inPip) View.VISIBLE else View.GONE
         menu.refresh()
@@ -495,11 +509,20 @@ class MainActivity : Activity(), Session.Ui {
         markTool()
     }
 
-    private fun markTool() = toolButtons.forEach { (t, b) ->
-        b.background = rounded(if (t == penTool) ACCENT else SURFACE_2, 10f)
+    private fun markTool() {
+        toolButtons.forEach { (t, b) ->
+            b.background = rounded(if (t == penTool) ACCENT else SURFACE_2, 10f)
+        }
+        if (::colorButton.isInitialized) {
+            colorButton.background = rounded(SURFACE_2, 10f).apply { setStroke(px(4f), inkColor) }
+        }
     }
 
     private fun releasePen() {
+        if (inking) {
+            Session.client?.sendInk(Protocol.INK_END)
+            inking = false
+        }
         if (penPressing) {
             Session.client?.sendMouse(Protocol.MOUSE_BUTTON_UP, Protocol.MOUSE_LEFT, 0f, 0f, 0f)
             penPressing = false
@@ -518,6 +541,25 @@ class MainActivity : Activity(), Session.Ui {
             val i = (0 until e.pointerCount).first { isPen(e, it) }
             val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
             val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
+            if (penTool == Presenter.PenTool.DRAW) {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        // About 3 dp on the tablet, a little heavier with pressure.
+                        val w = (2f + 3f * e.getPressure(i).coerceIn(0f, 1f)) * dp / v.width
+                        c.sendInk(Protocol.INK_BEGIN, inkColor, w, x, y)
+                        inking = true
+                    }
+                    MotionEvent.ACTION_MOVE -> if (inking) {
+                        for (h in 0 until e.historySize) {
+                            c.sendInk(Protocol.INK_POINT, x = (e.getHistoricalX(i, h) / v.width).coerceIn(0f, 1f),
+                                y = (e.getHistoricalY(i, h) / v.height).coerceIn(0f, 1f))
+                        }
+                        c.sendInk(Protocol.INK_POINT, x = x, y = y)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> releasePen()
+                }
+                return
+            }
             c.sendMouse(Protocol.MOUSE_MOVE_ABSOLUTE, 0, x, y, 0f)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> if (Presenter.penPresses(penTool) && !penPressing) {
@@ -1124,7 +1166,8 @@ class MainActivity : Activity(), Session.Ui {
         }
         penWasPressed = pressed
         if (presenting) {
-            if (e.actionMasked == MotionEvent.ACTION_HOVER_ENTER || e.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+            val hoverMove = e.actionMasked == MotionEvent.ACTION_HOVER_ENTER || e.actionMasked == MotionEvent.ACTION_HOVER_MOVE
+            if (hoverMove && penTool != Presenter.PenTool.DRAW) {
                 c.sendMouse(Protocol.MOUSE_MOVE_ABSOLUTE, 0, (e.x / v.width).coerceIn(0f, 1f),
                     (e.y / v.height).coerceIn(0f, 1f), 0f)
             }

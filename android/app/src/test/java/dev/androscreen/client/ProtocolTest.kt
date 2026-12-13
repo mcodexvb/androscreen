@@ -90,4 +90,12 @@ class ProtocolTest {
         assertEquals(true, pkt.isConfig)
         assertEquals(5, pkt.size)
     }
+
+    @Test
+    fun inkLayoutMatchesTheHost() {
+        // Same bytes as the host's ink_layout_is_pinned test.
+        val b = Protocol.ink(Protocol.INK_POINT, 0x04010203, 0.5f, 1f, -1f)
+        val want = intArrayOf(1, 1, 2, 3, 4, 0, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0)
+        org.junit.Assert.assertArrayEquals(want.map { it.toByte() }.toByteArray(), b)
+    }
 }

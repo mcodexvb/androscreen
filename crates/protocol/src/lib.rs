@@ -101,6 +101,8 @@ pub mod msg_type {
     pub const DISPLAYS: u8 = 0x77;
     /// Client -> host, 1 byte: mirror this monitor instead (index into DISPLAYS).
     pub const SELECT_DISPLAY: u8 = 0x78;
+    /// Client -> host, [`super::InkEvent`]: ink drawn over the PC's screen.
+    pub const INK: u8 = 0x79;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -337,6 +339,75 @@ impl MouseButton {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InkKind {
+    /// A new stroke starts at `x`, `y` with `color` and `width`.
+    Begin = 0,
+    /// The current stroke continues to `x`, `y`.
+    Point = 1,
+    End = 2,
+    /// Remove the last stroke.
+    Undo = 3,
+    /// Remove all ink.
+    Clear = 4,
+}
+
+impl TryFrom<u8> for InkKind {
+    type Error = io::Error;
+    fn try_from(v: u8) -> io::Result<Self> {
+        Ok(match v {
+            0 => Self::Begin,
+            1 => Self::Point,
+            2 => Self::End,
+            3 => Self::Undo,
+            4 => Self::Clear,
+            _ => return Err(invalid("unknown ink event")),
+        })
+    }
+}
+
+/// Ink drawn on the phone and shown over the PC's screen (presentations).
+/// Layout: kind u8, color RGBA 4 bytes, 3 reserved, width f32 (a fraction of
+/// the video's width), x f32, y f32 (0.0..=1.0 over the video frame).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkEvent {
+    pub kind: InkKind,
+    pub color: [u8; 4],
+    pub width: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl InkEvent {
+    pub const SIZE: usize = 20;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(self.kind as u8);
+        out.extend_from_slice(&self.color);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(&self.width.to_be_bytes());
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.y.to_be_bytes());
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != Self::SIZE {
+            return Err(invalid("ink event has wrong size"));
+        }
+        let f = |i: usize| f32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        Ok(Self {
+            kind: InkKind::try_from(p[0])?,
+            color: [p[1], p[2], p[3], p[4]],
+            width: f(8),
+            x: f(12),
+            y: f(16),
+        })
+    }
+}
+
 /// Mouse input from the phone's mouse and trackpad modes.
 /// Layout: kind u8, button u8 (0 if none), 2 reserved bytes, x f32, y f32,
 /// amount f32.
@@ -569,6 +640,7 @@ pub enum Message {
     },
     Displays(Displays),
     SelectDisplay(u8),
+    Ink(InkEvent),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -604,6 +676,7 @@ impl Message {
             Message::Clipboard(t) => (CLIPBOARD, t.as_bytes().to_vec()),
             Message::Displays(d) => (DISPLAYS, serde_json::to_vec(d).map_err(io::Error::other)?),
             Message::SelectDisplay(i) => (SELECT_DISPLAY, vec![*i]),
+            Message::Ink(e) => (INK, e.encode()),
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -661,6 +734,10 @@ impl Message {
             },
             DISPLAYS => Message::Displays(serde_json::from_slice(payload).map_err(json_err)?),
             SELECT_DISPLAY => Message::SelectDisplay(payload.first().copied().unwrap_or(0)),
+            INK => match InkEvent::decode(payload) {
+                Ok(e) => Message::Ink(e),
+                Err(_) => Message::Unknown(INK),
+            },
             CLIPBOARD => Message::Clipboard(String::from_utf8_lossy(payload).into_owned()),
             SCREENSHOT => Message::Screenshot,
             NOTICE => Message::Notice(String::from_utf8_lossy(payload).into_owned()),
@@ -787,6 +864,13 @@ mod tests {
             current: 1,
         }));
         roundtrip(Message::SelectDisplay(1));
+        roundtrip(Message::Ink(InkEvent {
+            kind: InkKind::Begin,
+            color: [239, 68, 68, 255],
+            width: 0.004,
+            x: 0.25,
+            y: 0.75,
+        }));
         roundtrip(Message::Notice("saved".into()));
         roundtrip(Message::FileOffer(FileOffer {
             id: 7,
@@ -877,6 +961,22 @@ mod tests {
         assert_eq!(
             ev.encode(),
             vec![2, 2, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0]
+        );
+    }
+
+    #[test]
+    fn ink_layout_is_pinned() {
+        // The Android app writes this layout by hand; keep them in sync.
+        let ev = InkEvent {
+            kind: InkKind::Point,
+            color: [1, 2, 3, 4],
+            width: 0.5,
+            x: 1.0,
+            y: -1.0,
+        };
+        assert_eq!(
+            ev.encode(),
+            vec![1, 1, 2, 3, 4, 0, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0]
         );
     }
 

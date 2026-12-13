@@ -172,6 +172,7 @@ Open the quick menu and tap **Present**. The laptop can stay at the projector wh
 
 - **Next / Back**: the big buttons, a swipe left or right on the slide, a tap on the slide, the S Pen side button, or the tablet's volume keys (down = next, up = back).
 - **Start** (F5), **From here** (Shift+F5), **Black** (B), **End show** (Esc), and a timer (tap it to restart).
+- **Draw (any app)**: the S Pen draws on top of whatever the PC shows, so everyone sees it on the projector. **Colour** cycles the ink colour, **Undo ink** removes the last stroke, **Erase ink** clears it all; closing the presenter bar or disconnecting clears it too. Clicks pass through the ink to the apps underneath.
 - **Pen tools** for PowerPoint's slide show: **Laser** (the red dot follows the S Pen, hovering or touching), **Ink** and **Highlight** (draw on the slide for everyone; **Erase ink** clears it), **Pointer** (touching clicks, for links and videos).
 - Tip: in second-screen mode, put PowerPoint's Presenter View (notes, next slide, timer) on the tablet and the slide show on the projector.
 

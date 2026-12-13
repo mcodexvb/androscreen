@@ -20,6 +20,8 @@ pub const MAX_CONTACTS: usize = 10;
 /// Held contacts are re-sent this often so the OS doesn't time them out
 /// while a finger rests without moving.
 const KEEPALIVE: Duration = Duration::from_millis(100);
+/// Ink over the screen is redrawn at most this often.
+const INK_FRAME: Duration = Duration::from_millis(16);
 
 /// A monitor's rectangle in desktop pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +351,7 @@ pub enum InputEvent {
     Text(String),
     Key(Key),
     Combo(KeyCombo),
+    Ink(androscreen_protocol::InkEvent),
 }
 
 /// A mouse action resolved to desktop pixels.
@@ -501,8 +504,17 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<InputEvent> {
             let mut pen = PenTracker::default();
             let mut mouse = MouseTracker::default();
             let mut errors = ErrorLog::default();
+            let mut ink = crate::ink::Ink::default();
+            let mut last_ink = std::time::Instant::now();
             loop {
-                match rx.recv_timeout(KEEPALIVE) {
+                ink.pump();
+                if ink.is_dirty() && last_ink.elapsed() >= INK_FRAME {
+                    ink.present();
+                    last_ink = std::time::Instant::now();
+                }
+                let wait = if ink.is_dirty() { INK_FRAME } else { KEEPALIVE };
+                match rx.recv_timeout(wait) {
+                    Ok(InputEvent::Ink(ev)) => ink.handle(&ev, current_rect(&shared)),
                     Ok(InputEvent::Touch(ev)) => {
                         let point = current_rect(&shared).map(ev.x, ev.y);
                         match ev.tool {
@@ -560,6 +572,7 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<InputEvent> {
                             errors.check(injector.pen(&s));
                         }
                         errors.check(injector.release_buttons());
+                        ink.close();
                         return;
                     }
                 }

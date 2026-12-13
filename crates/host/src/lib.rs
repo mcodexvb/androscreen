@@ -9,6 +9,7 @@ mod discovery;
 mod encoder;
 mod extend;
 pub mod identity;
+mod ink;
 mod input;
 pub mod server;
 pub mod service;

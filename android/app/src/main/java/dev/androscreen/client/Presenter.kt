@@ -16,6 +16,8 @@ object Presenter {
         INK("Ink"),
         /** PowerPoint's highlighter (Ctrl+I). */
         HIGHLIGHT("Highlight"),
+        /** Ink drawn over any app on the PC's screen, shown on the projector. */
+        DRAW("Draw (any app)"),
         /** The normal arrow (Ctrl+A): touching clicks, for links and videos. */
         POINTER("Pointer"),
     }
@@ -25,11 +27,17 @@ object Presenter {
         PenTool.LASER -> Protocol.MOD_CTRL to 'L'.code
         PenTool.INK -> Protocol.MOD_CTRL to 'P'.code
         PenTool.HIGHLIGHT -> Protocol.MOD_CTRL to 'I'.code
-        PenTool.POINTER -> Protocol.MOD_CTRL to 'A'.code
+        PenTool.POINTER, PenTool.DRAW -> Protocol.MOD_CTRL to 'A'.code
     }
 
+    /** Ink colours for [PenTool.DRAW], ARGB. */
+    val INK_COLORS = intArrayOf(
+        0xFFEF4444.toInt(), 0xFFFACC15.toInt(), 0xFF22C55E.toInt(), 0xFF3B82F6.toInt(),
+        0xFFFFFFFF.toInt(), 0xFF111111.toInt(),
+    )
+
     /** Whether the pen touching the slide presses the left button with [tool]. */
-    fun penPresses(tool: PenTool) = tool != PenTool.LASER
+    fun penPresses(tool: PenTool) = tool != PenTool.LASER && tool != PenTool.DRAW
 
     /**
      * A finger stroke on the slide: a swipe left is the next slide, a swipe

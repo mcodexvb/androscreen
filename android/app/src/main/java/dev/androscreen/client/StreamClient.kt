@@ -93,6 +93,10 @@ class StreamClient(
         send(Protocol.MOUSE, Protocol.mouse(kind, button, x, y, amount))
     }
 
+    fun sendInk(kind: Int, color: Int = 0, width: Float = 0f, x: Float = 0f, y: Float = 0f) {
+        send(Protocol.INK, Protocol.ink(kind, color, width, x, y))
+    }
+
     fun sendText(text: String) {
         if (text.isNotEmpty()) send(Protocol.TEXT, text.toByteArray(Charsets.UTF_8))
     }

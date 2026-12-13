@@ -439,6 +439,12 @@ fn read_loop(
                 }
                 continue;
             }
+            Message::Ink(e) => {
+                if touches.send(input::InputEvent::Ink(e)).is_err() {
+                    return;
+                }
+                continue;
+            }
             Message::Text(t) => {
                 if touches.send(input::InputEvent::Text(t)).is_err() {
                     return;
