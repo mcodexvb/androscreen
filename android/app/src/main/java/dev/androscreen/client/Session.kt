@@ -23,6 +23,8 @@ object Session {
         fun onRoundTrip(ms: Long)
         /** Blocks the connection thread until the user answers. Called off the main thread. */
         fun confirmPairing(code: String, identityChanged: Boolean, needsPassword: Boolean): String?
+        /** The app in front on the PC changed. */
+        fun onAppContext(previous: AppTools.Context?, now: AppTools.Context) {}
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -71,7 +73,71 @@ object Session {
     }
 
     /** The user ended the session. */
+    // --- camera and microphone for the PC ---
+
+    private var camera: CameraStreamer? = null
+    private var mic: MicStreamer? = null
+    var cameraFront = false
+        private set
+    val cameraOn: Boolean get() = camera != null
+    val micOn: Boolean get() = mic != null
+
+    /** Call only with the CAMERA permission granted, while the app is on screen. */
+    fun startCamera(front: Boolean = cameraFront) {
+        val c = client ?: return
+        stopCamera()
+        cameraFront = front
+        ConnectionService.setCapture(app, camera = true, mic = mic != null)
+        camera = CameraStreamer(app, c, front) { msg ->
+            main.post {
+                camera = null
+                ConnectionService.setCapture(app, camera = false, mic = mic != null)
+                toast(msg)
+                ui?.onStateChanged()
+            }
+        }.also { it.start() }
+        ui?.onStateChanged()
+    }
+
+    fun displayRotated() = camera?.displayRotated()
+
+    fun stopCamera() {
+        camera?.stop()
+        camera = null
+        ConnectionService.setCapture(app, camera = false, mic = mic != null)
+        ui?.onStateChanged()
+    }
+
+    /** Call only with the RECORD_AUDIO permission granted, while the app is on screen. */
+    fun startMic() {
+        val c = client ?: return
+        if (mic != null) return
+        ConnectionService.setCapture(app, camera = camera != null, mic = true)
+        mic = MicStreamer(c) { msg ->
+            main.post {
+                mic = null
+                ConnectionService.setCapture(app, camera = camera != null, mic = false)
+                toast(msg)
+                ui?.onStateChanged()
+            }
+        }.also { it.start() }
+        ui?.onStateChanged()
+    }
+
+    fun stopMic() {
+        mic?.stop()
+        mic = null
+        ConnectionService.setCapture(app, camera = camera != null, mic = false)
+        ui?.onStateChanged()
+    }
+
+    private fun stopCapture() {
+        camera?.stop(); camera = null
+        mic?.stop(); mic = null
+    }
+
     fun disconnect(reason: String = "Disconnected") {
+        stopCapture()
         main.removeCallbacks(retry)
         target = null
         val c = client
@@ -85,6 +151,7 @@ object Session {
     private fun start() {
         val (host, port, info, fingerprint) = target ?: return
         displays = emptyList()
+        appContext = null
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
         client = StreamClient(app, host, port, info, paired, Bound(generation), fingerprint).also { it.start() }
@@ -148,6 +215,16 @@ object Session {
             }
         }
 
+        override fun onAppContext(context: AppTools.Context) {
+            main.post {
+                if (current()) {
+                    val previous = appContext
+                    appContext = context
+                    ui?.onAppContext(previous, context)
+                }
+            }
+        }
+
         override fun onFileReceived(name: String) {
             main.post { toast("Received $name (in Downloads/AndroScreen)") }
         }
@@ -156,6 +233,10 @@ object Session {
             main.post { if (error != null) toast("Could not send $name: $error") }
         }
     }
+
+    /** The app in front on the PC, once the PC has said. */
+    var appContext: AppTools.Context? = null
+        private set
 
     /** Mirror mode: the PC's monitors (empty if there's only one, or in second-screen mode). */
     var displays: List<String> = emptyList()
@@ -211,6 +292,8 @@ object Session {
 
     private fun ended(error: Throwable?, streamed: Boolean) {
         if (target == null) return
+        // The camera and microphone belong to the connection that ended.
+        stopCapture()
         client = null
         val reason = when (error) {
             null -> "The PC ended the session."
@@ -255,7 +338,20 @@ class ConnectionService : android.app.Service() {
         val n = notification(this)
         try {
             foreground = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Android needs the camera and microphone types to keep them
+                // running while the app is in the background (picture-in-picture).
+                var type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                if (captureCamera) type = type or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (captureMic) type = type or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                try {
+                    startForeground(ID, n, type)
+                } catch (e: SecurityException) {
+                    // Camera/mic type refused (e.g. permission just revoked): keep the session.
+                    Log.w("AndroScreen", "camera/microphone service type refused", e)
+                    startForeground(ID, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(ID, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             } else {
                 startForeground(ID, n)
@@ -297,7 +393,20 @@ class ConnectionService : android.app.Service() {
             }
         }
 
+        @Volatile private var captureCamera = false
+        @Volatile private var captureMic = false
+
+        /** Updates the service's types for the camera and microphone. */
+        fun setCapture(context: Context, camera: Boolean, mic: Boolean) {
+            if (camera == captureCamera && mic == captureMic) return
+            captureCamera = camera
+            captureMic = mic
+            if (running) start(context)
+        }
+
         fun stop(context: Context) {
+            captureCamera = false
+            captureMic = false
             if (!running) return
             running = false
             // If it hasn't started yet, onStartCommand sees the session is over and stops itself.

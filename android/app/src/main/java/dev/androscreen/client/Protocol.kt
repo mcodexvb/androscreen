@@ -41,6 +41,15 @@ object Protocol {
     const val DISPLAYS: Int = 0x77
     const val SELECT_DISPLAY: Int = 0x78
     const val INK: Int = 0x79
+    const val APP_CONTEXT: Int = 0x7A
+    /** Tablet -> PC, JSON: the camera stream started ({on, width, height, rotation, front}) or stopped. */
+    const val CAMERA_STATE: Int = 0x80
+    /** Tablet -> PC: H.264 from the tablet's camera, laid out like VIDEO. */
+    const val CAMERA_VIDEO: Int = 0x82
+    /** Tablet -> PC, JSON: the microphone stream started ({on, rate, channels}) or stopped. */
+    const val MIC_STATE: Int = 0x83
+    /** Tablet -> PC: pts u64 (µs), then 16-bit little-endian PCM. */
+    const val MIC_AUDIO: Int = 0x85
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

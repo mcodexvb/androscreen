@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/host", "crates/desktop"]
+members = ["crates/protocol", "crates/camshare", "crates/host", "crates/vcam", "crates/desktop"]
 # The desktop app needs WebView system libraries; build it explicitly with
 # `-p androscreen-desktop`.
-default-members = ["crates/protocol", "crates/host"]
+default-members = ["crates/protocol", "crates/camshare", "crates/host", "crates/vcam"]
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.7"
 edition = "2021"

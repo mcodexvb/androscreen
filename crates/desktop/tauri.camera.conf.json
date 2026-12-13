@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/release/androscreen_vcam.dll": "androscreen_vcam.dll"
+    }
+  }
+}

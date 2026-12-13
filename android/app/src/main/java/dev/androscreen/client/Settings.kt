@@ -77,6 +77,11 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putBoolean("share_clipboard", v).apply()
 
     /** Try again by itself when Wi-Fi or USB drops. */
+    /** Offer tools for the app in front on the PC, and open the presenter bar for slide shows. */
+    var adaptToApp: Boolean
+        get() = prefs.getBoolean("adapt_to_app", true)
+        set(v) = prefs.edit().putBoolean("adapt_to_app", v).apply()
+
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
         set(v) = prefs.edit().putBoolean("auto_reconnect", v).apply()

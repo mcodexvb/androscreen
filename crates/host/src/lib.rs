@@ -3,6 +3,7 @@
 
 mod adapt;
 pub mod adb;
+mod appctx;
 pub mod approve;
 mod capture;
 mod convert;
@@ -12,6 +13,7 @@ mod extend;
 pub mod identity;
 mod ink;
 mod input;
+mod media;
 pub mod server;
 pub mod service;
 pub mod share;
