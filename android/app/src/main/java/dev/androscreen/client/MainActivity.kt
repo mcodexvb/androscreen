@@ -349,6 +349,9 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Privacy mode", { Session.privacyOn }) {
                     Session.setPrivacy(!Session.privacyOn)
                 },
+                QuickMenu.Item("Record", { Session.recording }) {
+                    Session.toggleRecording()
+                },
             ) + (if (Session.cameraOn) listOf(
                 QuickMenu.Item(if (Session.cameraFront) "Use back camera" else "Use front camera") {
                     Session.startCamera(!Session.cameraFront)

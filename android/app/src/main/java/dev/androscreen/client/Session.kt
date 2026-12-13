@@ -85,6 +85,20 @@ object Session {
     /** The PC's sound plays on the tablet (remembered for next time). */
     val pcSoundOn: Boolean get() = settings.pcSound
 
+    val recording: Boolean get() = client?.recording == true
+
+    fun toggleRecording() {
+        val c = client ?: return
+        if (c.recording) {
+            val msg = c.stopRecording()
+            if (msg != null) toast(msg)
+        } else {
+            c.startRecording()
+            if (c.recording) toast("Recording. Tap Record again to stop; it's saved in Movies/AndroScreen.")
+        }
+        ui?.onStateChanged()
+    }
+
     /** The PC's own screen is blanked (this session only). */
     var privacyOn = false
         private set

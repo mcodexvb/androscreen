@@ -87,6 +87,35 @@ class StreamClient(
     }
 
     @Volatile private var pcSound: PcSoundPlayer? = null
+    @Volatile private var audioConfig: Recorder.AudioConfig? = null
+    @Volatile private var lastConfig: Protocol.VideoPacket? = null
+    @Volatile private var videoSize = 0 to 0
+    @Volatile private var recorder: Recorder? = null
+    val recording: Boolean get() = recorder != null
+
+    /** Starts recording the session on the tablet. */
+    fun startRecording() {
+        if (recorder != null) return
+        val (w, h) = videoSize
+        if (w == 0) return
+        val r = Recorder(context, w, h, if (pcSound != null) audioConfig else null)
+        lastConfig?.let { r.video(it) }
+        recorder = r
+        // Recording starts at the next keyframe; ask for one now.
+        send(Protocol.REQUEST_KEYFRAME, ByteArray(0))
+    }
+
+    /** Stops recording; returns where the file went, or an error to show. */
+    fun stopRecording(): String? {
+        val r = recorder ?: return null
+        recorder = null
+        val saved = r.finish()
+        return when {
+            saved != null -> "Recording saved in $saved"
+            r.failed != null -> "Recording failed: ${r.failed}"
+            else -> "Nothing was recorded."
+        }
+    }
 
     /** Blank the PC's own monitors (or show them again). */
     fun sendPrivacy(on: Boolean) = send(Protocol.PRIVACY, byteArrayOf(if (on) 1 else 0))
@@ -98,6 +127,9 @@ class StreamClient(
     }
 
     fun stop() {
+        stopRecording()?.let { msg ->
+            android.os.Handler(android.os.Looper.getMainLooper()).post { Session.toast(msg) }
+        }
         pcSound?.stop()
         pcSound = null
         running.set(false)
@@ -294,7 +326,12 @@ class StreamClient(
             while (running.get()) {
                 val frame = Protocol.read(input) ?: break
                 when (frame.type) {
-                    Protocol.VIDEO -> decoder.queue(Protocol.parseVideo(frame.payload))
+                    Protocol.VIDEO -> {
+                        val p = Protocol.parseVideo(frame.payload)
+                        if (p.isConfig) lastConfig = p
+                        recorder?.video(p)
+                        decoder.queue(p)
+                    }
                     Protocol.STREAM_CONFIG -> streamConfig(frame.payload)
                     Protocol.ERROR -> throw HostClosedException(String(frame.payload, Charsets.UTF_8))
                     Protocol.CLIPBOARD -> listener.onClipboard(String(frame.payload, Charsets.UTF_8))
@@ -314,12 +351,17 @@ class StreamClient(
                         val a = o.optJSONArray("asc")
                         val asc = ByteArray(a?.length() ?: 0) { a!!.getInt(it).toByte() }
                         pcSound?.stop()
+                        audioConfig = if (asc.isNotEmpty()) {
+                            Recorder.AudioConfig(o.optInt("sample_rate", 48000), o.optInt("channels", 2), asc)
+                        } else null
                         pcSound = if (o.optString("codec") == "aac" && asc.isNotEmpty()) {
                             PcSoundPlayer(o.optInt("sample_rate", 48000), o.optInt("channels", 2), asc)
                         } else null
                     }
                     Protocol.PC_AUDIO -> if (frame.payload.size > 8) {
-                        pcSound?.frame(frame.payload.copyOfRange(8, frame.payload.size))
+                        val data = frame.payload.copyOfRange(8, frame.payload.size)
+                        pcSound?.frame(data)
+                        recorder?.audio(Protocol.readU64(frame.payload), data)
                     }
                     Protocol.APP_CONTEXT -> {
                         val o = JSONObject(String(frame.payload, Charsets.UTF_8))
@@ -357,6 +399,13 @@ class StreamClient(
         }
         val width = cfg.getInt("width")
         val height = cfg.getInt("height")
+        // A new picture size can't continue the same file.
+        if (recorder != null && videoSize != (width to height)) {
+            stopRecording()?.let { msg ->
+                android.os.Handler(android.os.Looper.getMainLooper()).post { Session.toast(msg) }
+            }
+        }
+        videoSize = width to height
         decoder.configure(width, height)
         listener.onStreamConfig(width, height)
     }

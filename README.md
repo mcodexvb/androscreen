@@ -242,6 +242,14 @@ share the clipboard, send files, and play the PC's sound. The switches apply
 right away, also in the middle of a session (`--no-input`, `--no-clipboard`,
 `--no-files`, `--no-sound` on the command line).
 
+### Record a session
+
+Quick menu > **Record** saves the session as an MP4 in Movies/AndroScreen on
+the tablet, with the PC's sound when PC sound is on. It stores the video the
+PC already sends, so it costs no extra data or CPU on the PC. Tap Record again
+to stop; recording also stops (and saves) when the session ends or the
+picture size changes.
+
 ### Wake the PC
 
 After connecting once, the tablet knows the PC's network card addresses and
