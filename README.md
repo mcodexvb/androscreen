@@ -166,6 +166,17 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
 Windows does not let a normal app send input into windows running as
 administrator. To control those, run `androscreen` as administrator too.
 
+### Presentation mode
+
+Open the quick menu and tap **Present**. The laptop can stay at the projector while you walk around with the tablet (Wi-Fi or a phone hotspot).
+
+- **Next / Back**: the big buttons, a swipe left or right on the slide, a tap on the slide, the S Pen side button, or the tablet's volume keys (down = next, up = back).
+- **Start** (F5), **From here** (Shift+F5), **Black** (B), **End show** (Esc), and a timer (tap it to restart).
+- **Pen tools** for PowerPoint's slide show: **Laser** (the red dot follows the S Pen, hovering or touching), **Ink** and **Highlight** (draw on the slide for everyone; **Erase ink** clears it), **Pointer** (touching clicks, for links and videos).
+- Tip: in second-screen mode, put PowerPoint's Presenter View (notes, next slide, timer) on the tablet and the slide show on the projector.
+
+The arrows, B and Esc also work in Google Slides and most PDF viewers; the pen tools are PowerPoint's.
+
 ## Building
 
 PC app (stable Rust):

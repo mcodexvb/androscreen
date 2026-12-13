@@ -68,6 +68,26 @@ class MainActivity : Activity(), Session.Ui {
     private var locked = false
     private var penWasPressed = false
 
+    // Presentation mode.
+    private lateinit var presentBar: android.widget.HorizontalScrollView
+    private lateinit var timerText: TextView
+    private val toolButtons = HashMap<Presenter.PenTool, Button>()
+    private var presenting = false
+    private var penTool = Presenter.PenTool.LASER
+    private var presentStart = 0L
+    private var penPressing = false
+    private var swipeX = 0f
+    private var swipeY = 0f
+    private var swipeTime = 0L
+    private var swipeFingers = 0
+    private val tick = object : Runnable {
+        override fun run() {
+            timerText.text = if (presentStart == 0L) "0:00" else
+                Presenter.clock(android.os.SystemClock.elapsedRealtime() - presentStart)
+            if (presenting) handler.postDelayed(this, 1000)
+        }
+    }
+
     private lateinit var panelScroll: ScrollView
     private lateinit var lastPcBox: LinearLayout
     private lateinit var pcList: LinearLayout
@@ -238,6 +258,7 @@ class MainActivity : Activity(), Session.Ui {
         buildBanner()
         buildDrawing()
         buildWritePanel()
+        buildPresentBar()
         menu = QuickMenu(this, root, getSharedPreferences("androscreen", MODE_PRIVATE))
         menu.setSections(menuSections())
         buildPanel()
@@ -275,6 +296,7 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Keyboard", { keyboard.isShowing }) { menu.close(); keyboard.toggle() },
                 QuickMenu.Item("Draw", { drawing }) { menu.close(); setDrawing(!drawing) },
                 QuickMenu.Item("Write", { writePanel.visibility == View.VISIBLE }) { menu.close(); toggleWrite() },
+                QuickMenu.Item("Present", { presenting }) { menu.close(); setPresenting(!presenting) },
                 QuickMenu.Item("Lock touch", { locked }) {
                     locked = !locked
                     gestures.cancel()
@@ -388,6 +410,137 @@ class MainActivity : Activity(), Session.Ui {
                 }
             }.start()
         }, handler)
+    }
+
+    private fun buildPresentBar() {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.argb(235, 17, 24, 39), 16f)
+            setPadding(px(8f), px(8f), px(8f), px(8f))
+        }
+        fun add(label: String, color: Int = SURFACE_2, wide: Boolean = false, f: () -> Unit) =
+            button(label, color, f).also {
+                if (wide) { it.textSize = 18f; it.minWidth = px(120f) }
+                bar.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    px(if (wide) 56f else 44f)).apply { marginStart = px(4f); marginEnd = px(4f) })
+            }
+        add("◀  Back", ACCENT, wide = true) { slide(Presenter.Action.BACK) }
+        add("Start") { startShow(fromHere = false) }
+        add("From here") { startShow(fromHere = true) }
+        add("Black") { Session.client?.sendShortcut(0, 'B'.code) }
+        for (t in Presenter.PenTool.entries) toolButtons[t] = add(t.label) { setPenTool(t) }
+        add("Erase ink") { Session.client?.sendShortcut(0, 'E'.code) }
+        timerText = label("0:00", 18f, Color.WHITE).apply {
+            setPadding(px(12f), 0, px(12f), 0)
+            setOnClickListener { presentStart = android.os.SystemClock.elapsedRealtime(); tick.run() }
+        }
+        bar.addView(timerText)
+        add("End show", DANGER) { Session.client?.sendShortcut(0, Protocol.KEY_ESCAPE); presentStart = 0L; tick.run() }
+        add("Close") { setPresenting(false) }
+        add("Next  ▶", ACCENT, wide = true) { slide(Presenter.Action.NEXT) }
+        presentBar = android.widget.HorizontalScrollView(this).apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            addView(bar)
+        }
+        root.addView(presentBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = px(12f) })
+        markTool()
+    }
+
+    private fun setPresenting(on: Boolean) {
+        presenting = on
+        gestures.cancel()
+        if (on) {
+            if (drawing) setDrawing(false)
+            if (writePanel.visibility == View.VISIBLE) toggleWrite()
+            handler.removeCallbacks(tick)
+            tick.run()
+        } else {
+            releasePen()
+            handler.removeCallbacks(tick)
+        }
+        presentBar.visibility = if (on && !inPip) View.VISIBLE else View.GONE
+        menu.refresh()
+        updateStats()
+    }
+
+    private fun slide(a: Presenter.Action) {
+        val c = Session.client ?: return
+        when (a) {
+            Presenter.Action.NEXT -> c.sendShortcut(0, Protocol.KEY_RIGHT)
+            Presenter.Action.BACK -> c.sendShortcut(0, Protocol.KEY_LEFT)
+            Presenter.Action.NONE -> return
+        }
+        surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+    }
+
+    /** F5 starts PowerPoint's slide show from the beginning, Shift+F5 from the current slide. */
+    private fun startShow(fromHere: Boolean) {
+        val c = Session.client ?: return
+        c.sendShortcut(if (fromHere) Protocol.MOD_SHIFT else 0, Protocol.KEY_F1 + 4)
+        presentStart = android.os.SystemClock.elapsedRealtime()
+        tick.run()
+        // Pick the pen tool once the show has opened.
+        handler.postDelayed({ if (presenting) setPenTool(penTool) }, 1500)
+    }
+
+    private fun setPenTool(t: Presenter.PenTool) {
+        releasePen()
+        penTool = t
+        val (mods, key) = Presenter.toolShortcut(t)
+        Session.client?.sendShortcut(mods, key)
+        markTool()
+    }
+
+    private fun markTool() = toolButtons.forEach { (t, b) ->
+        b.background = rounded(if (t == penTool) ACCENT else SURFACE_2, 10f)
+    }
+
+    private fun releasePen() {
+        if (penPressing) {
+            Session.client?.sendMouse(Protocol.MOUSE_BUTTON_UP, Protocol.MOUSE_LEFT, 0f, 0f, 0f)
+            penPressing = false
+        }
+    }
+
+    /**
+     * While presenting, the pen moves the PC pointer to where it is (hovering
+     * or touching), so the laser follows it, and touching draws with the ink
+     * tools. A finger swipe or tap changes slides.
+     */
+    private fun onPresentTouch(c: StreamClient, v: View, e: MotionEvent) {
+        val pen = (0 until e.pointerCount).any { isPen(e, it) }
+        if (pen) {
+            swipeFingers = 0
+            val i = (0 until e.pointerCount).first { isPen(e, it) }
+            val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
+            val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
+            c.sendMouse(Protocol.MOUSE_MOVE_ABSOLUTE, 0, x, y, 0f)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> if (Presenter.penPresses(penTool) && !penPressing) {
+                    c.sendMouse(Protocol.MOUSE_BUTTON_DOWN, Protocol.MOUSE_LEFT, 0f, 0f, 0f)
+                    penPressing = true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> releasePen()
+            }
+            return
+        }
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeX = e.x; swipeY = e.y; swipeTime = e.eventTime; swipeFingers = 1
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> swipeFingers = 2
+            MotionEvent.ACTION_UP -> {
+                if (swipeFingers == 1) {
+                    slide(Presenter.classify((e.x - swipeX) / dp, (e.y - swipeY) / dp, e.eventTime - swipeTime))
+                }
+                swipeFingers = 0
+            }
+            MotionEvent.ACTION_CANCEL -> swipeFingers = 0
+        }
     }
 
     private fun buildWritePanel() {
@@ -531,6 +684,8 @@ class MainActivity : Activity(), Session.Ui {
         menu.visible = live && !inPip
         menu.setSections(menuSections())
         if (!live && drawing) setDrawing(false)
+        if (!live && presenting) setPresenting(false)
+        presentBar.visibility = if (presenting && live && !inPip) View.VISIBLE else View.GONE
         drawBar.visibility = if (drawing && live && !inPip) View.VISIBLE else View.GONE
         if ((!live || inPip) && writePanel.visibility == View.VISIBLE) toggleWrite()
         stats.visibility = if (live && !inPip && settings.showStats) View.VISIBLE else View.GONE
@@ -824,7 +979,7 @@ class MainActivity : Activity(), Session.Ui {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
-        if (inPip) gestures.cancel()
+        if (inPip) { gestures.cancel(); releasePen() }
         refresh()
     }
 
@@ -836,6 +991,7 @@ class MainActivity : Activity(), Session.Ui {
             keyboard.isShowing -> keyboard.hide()
             menu.isOpen -> menu.close()
             drawing -> setDrawing(false)
+            presenting -> setPresenting(false)
             writePanel.visibility == View.VISIBLE -> toggleWrite()
             live -> confirmDisconnect()
             else -> finish()
@@ -856,6 +1012,14 @@ class MainActivity : Activity(), Session.Ui {
 
     /** A hardware keyboard on the tablet types on the PC. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (presenting && Session.state == Session.State.STREAMING &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            // The volume keys work as a clicker: down = next slide, up = back.
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                slide(if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) Presenter.Action.NEXT else Presenter.Action.BACK)
+            }
+            return true
+        }
         val typingHere = writePanel.visibility == View.VISIBLE && writeField.hasFocus()
         if (Session.state == Session.State.STREAMING && !inPip && !typingHere && keyboard.forwardKey(event)) return true
         return super.dispatchKeyEvent(event)
@@ -893,6 +1057,10 @@ class MainActivity : Activity(), Session.Ui {
         if (Session.state != Session.State.STREAMING || inPip) return true
         if (menu.isOpen) menu.close()
         if (locked) return true
+        if (presenting) {
+            onPresentTouch(c, v, e)
+            return true
+        }
         // The pen always acts as a pen, and while it is down the palm is
         // ignored. Fingers follow the chosen mode.
         val pen = (0 until e.pointerCount).any { isPen(e, it) }
@@ -951,8 +1119,17 @@ class MainActivity : Activity(), Session.Ui {
         if (locked || inPip) return true
         // A click of the side button while the pen hovers runs the chosen action.
         val pressed = (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
-        if (pressed && !penWasPressed) penHoverClick(c)
+        if (pressed && !penWasPressed) {
+            if (presenting) slide(Presenter.Action.NEXT) else penHoverClick(c)
+        }
         penWasPressed = pressed
+        if (presenting) {
+            if (e.actionMasked == MotionEvent.ACTION_HOVER_ENTER || e.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+                c.sendMouse(Protocol.MOUSE_MOVE_ABSOLUTE, 0, (e.x / v.width).coerceIn(0f, 1f),
+                    (e.y / v.height).coerceIn(0f, 1f), 0f)
+            }
+            return true
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
                 sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_MOVE)
