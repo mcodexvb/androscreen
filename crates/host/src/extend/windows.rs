@@ -70,17 +70,13 @@ impl Drop for VirtualMonitor {
         if self.keep {
             return;
         }
-        // Take it off the desktop first: the driver may bring a monitor back
-        // when it restarts, and Windows would keep extending onto it (an
-        // invisible screen the mouse and new windows can wander into).
+        // Only take it off the desktop. The driver (v25.7) crashes when its
+        // monitor count is set to 0, and Windows disables it after a few
+        // crashes, so the monitor stays in the driver, detached and unused.
         detach_all();
-        match send_command("SETDISPLAYCOUNT 0") {
-            Ok(()) => log::info!("asked the driver to remove the virtual monitor"),
-            Err(e) => log::warn!("could not remove the virtual monitor: {e:#}"),
-        }
-        // Catch a monitor that the driver re-creates while restarting.
+        // Windows may re-attach it while settling; catch that for a moment.
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(500));
             detach_all();
         }
@@ -90,10 +86,10 @@ impl Drop for VirtualMonitor {
                  choose \"PC screen only\" to remove it"
             ),
             Vdd::Cloned => log::warn!(
-                "Windows is duplicating a screen onto a virtual monitor the driver kept; press \
-                 Win+P and choose \"PC screen only\" (or Extend) to stop it"
+                "Windows is duplicating a screen onto the unused virtual monitor; press Win+P \
+                 and choose \"PC screen only\" to stop it"
             ),
-            _ => log::info!("virtual monitor removed"),
+            _ => log::info!("virtual monitor taken off the desktop"),
         }
     }
 }
@@ -179,7 +175,10 @@ fn send_command(cmd: &str) -> Result<()> {
         .read(true)
         .write(true)
         .open(PIPE)
-        .context("connecting to the Virtual Display Driver (is it installed and enabled in Device Manager?)")?;
+        .context(
+            "the Virtual Display Driver isn't running. In Device Manager > Display adapters, \
+             disable and re-enable \"Virtual Display Driver\" (or restart the PC)",
+        )?;
     let bytes: Vec<u8> = cmd.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     pipe.write_all(&bytes)
         .with_context(|| format!("sending {cmd} to the Virtual Display Driver"))?;
