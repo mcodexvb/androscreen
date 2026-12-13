@@ -343,6 +343,9 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Mic to PC", { Session.micOn }) {
                     if (Session.micOn) Session.stopMic() else withPermission(Manifest.permission.RECORD_AUDIO) { Session.startMic() }
                 },
+                QuickMenu.Item("PC sound", { Session.pcSoundOn }) {
+                    Session.setPcSound(!Session.pcSoundOn)
+                },
             ) + (if (Session.cameraOn) listOf(
                 QuickMenu.Item(if (Session.cameraFront) "Use back camera" else "Use front camera") {
                     Session.startCamera(!Session.cameraFront)

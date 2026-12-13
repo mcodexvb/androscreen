@@ -219,6 +219,14 @@ The PC app's **Home** page shows a QR code. On the tablet tap **Scan QR code** a
 
 The tablet knows which app is in front on the PC (only the program's name and type are sent, never window titles) and puts tools for it at the top of the quick menu: PowerPoint, browsers (back, tabs, zoom), Word and Notepad (bold, italic, find), Excel (sheets, fill down), drawing apps (brush, eraser, undo, zoom), PDF readers (pages, annotate), video players (play/pause, seek), code editors and File Explorer. When a PowerPoint slide show starts, the presenter bar opens by itself and closes when the show ends. Turn this off in Settings ("Show tools for the app I'm using on the PC").
 
+### PC sound on the tablet
+
+Quick menu > **PC sound** plays what the PC plays on the tablet (handy for
+videos and presentations). The PC records its own output (nothing to install)
+and sends AAC at 128 kbit/s; the tablet drops sound that falls behind so it
+stays in step with the picture. The setting is remembered. The PC keeps
+playing through its own speakers too; mute them on the PC if you like.
+
 ### Tablet camera and microphone for PC apps
 
 Open the menu on the tablet and tap **Share > Camera to PC** or **Mic to PC**.

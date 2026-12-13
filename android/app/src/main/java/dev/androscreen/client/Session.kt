@@ -82,6 +82,15 @@ object Session {
     val cameraOn: Boolean get() = camera != null
     val micOn: Boolean get() = mic != null
 
+    /** The PC's sound plays on the tablet (remembered for next time). */
+    val pcSoundOn: Boolean get() = settings.pcSound
+
+    fun setPcSound(on: Boolean) {
+        settings.pcSound = on
+        client?.sendPcSound(on)
+        ui?.onStateChanged()
+    }
+
     /** Call only with the CAMERA permission granted, while the app is on screen. */
     fun startCamera(front: Boolean = cameraFront) {
         val c = client ?: return
@@ -294,7 +303,10 @@ object Session {
                 Settings.LastPc(t.first, t.second, c.hostName ?: t.first, fp)
             }
         }
-        if (state != State.STREAMING) setState(State.STREAMING)
+        if (state != State.STREAMING) {
+            if (settings.pcSound) c?.sendPcSound(true)
+            setState(State.STREAMING)
+        }
         ui?.onVideoSize(width, height)
     }
 

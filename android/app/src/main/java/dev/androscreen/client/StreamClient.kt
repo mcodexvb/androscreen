@@ -86,7 +86,17 @@ class StreamClient(
         Thread({ run() }, "androscreen-reader").start()
     }
 
+    @Volatile private var pcSound: PcSoundPlayer? = null
+
+    /** Ask the PC for its sound (or to stop sending it). */
+    fun sendPcSound(on: Boolean) {
+        if (!on) { pcSound?.stop(); pcSound = null }
+        send(Protocol.PC_AUDIO_STATE, JSONObject().put("on", on).toString().toByteArray(Charsets.UTF_8))
+    }
+
     fun stop() {
+        pcSound?.stop()
+        pcSound = null
         running.set(false)
         try { socket?.close() } catch (ignored: Exception) {}
         writer?.interrupt()
@@ -291,6 +301,18 @@ class StreamClient(
                         listener.onDisplays(List(arr.length()) { arr.getString(it) }, o.optInt("current", 0))
                     }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
+                    Protocol.PC_AUDIO_CONFIG -> {
+                        val o = JSONObject(String(frame.payload, Charsets.UTF_8))
+                        val a = o.optJSONArray("asc")
+                        val asc = ByteArray(a?.length() ?: 0) { a!!.getInt(it).toByte() }
+                        pcSound?.stop()
+                        pcSound = if (o.optString("codec") == "aac" && asc.isNotEmpty()) {
+                            PcSoundPlayer(o.optInt("sample_rate", 48000), o.optInt("channels", 2), asc)
+                        } else null
+                    }
+                    Protocol.PC_AUDIO -> if (frame.payload.size > 8) {
+                        pcSound?.frame(frame.payload.copyOfRange(8, frame.payload.size))
+                    }
                     Protocol.APP_CONTEXT -> {
                         val o = JSONObject(String(frame.payload, Charsets.UTF_8))
                         listener.onAppContext(AppTools.Context(o.optString("exe"), o.optString("name"),

@@ -17,6 +17,7 @@ mod ink;
 mod input;
 mod internet;
 mod media;
+mod pcaudio;
 pub mod server;
 pub mod service;
 pub mod share;

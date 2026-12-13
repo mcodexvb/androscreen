@@ -54,6 +54,12 @@ object Protocol {
     const val MIC_STATE: Int = 0x83
     /** Tablet -> PC: pts u64 (µs), then 16-bit little-endian PCM. */
     const val MIC_AUDIO: Int = 0x85
+    /** Tablet -> PC, JSON {on}: play the PC's sound here, or stop. */
+    const val PC_AUDIO_STATE: Int = 0x86
+    /** PC -> tablet, JSON {codec, sample_rate, channels, asc}: the PC's sound starts. */
+    const val PC_AUDIO_CONFIG: Int = 0x87
+    /** PC -> tablet: pts u64 (µs), then one raw AAC frame. */
+    const val PC_AUDIO: Int = 0x88
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

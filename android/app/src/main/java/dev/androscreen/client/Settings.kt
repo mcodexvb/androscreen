@@ -82,6 +82,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("adapt_to_app", true)
         set(v) = prefs.edit().putBoolean("adapt_to_app", v).apply()
 
+    /** Play the PC's sound on the tablet. */
+    var pcSound: Boolean
+        get() = prefs.getBoolean("pc_sound", false)
+        set(v) = prefs.edit().putBoolean("pc_sound", v).apply()
+
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
         set(v) = prefs.edit().putBoolean("auto_reconnect", v).apply()

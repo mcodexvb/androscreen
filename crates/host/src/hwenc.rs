@@ -40,7 +40,7 @@ pub struct HwEncoder {
 // The MFT is only used from the thread that streams.
 unsafe impl Send for HwEncoder {}
 
-fn startup() -> Result<()> {
+pub(crate) fn startup() -> Result<()> {
     use std::sync::Once;
     static INIT: Once = Once::new();
     static mut RESULT: Option<windows::core::HRESULT> = None;

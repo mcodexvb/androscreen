@@ -194,6 +194,8 @@ impl Drop for ActiveSession<'_> {
 /// Events from the reader thread to the streaming loop.
 enum Incoming {
     Ping(u64),
+    /// The PC's sound for the tablet; the counter is how many are queued.
+    Audio(Message, Arc<std::sync::atomic::AtomicUsize>),
     KeyframeRequest,
     Pause(bool),
     Screenshot,
@@ -695,6 +697,10 @@ fn read_loop(
             })
             .send(ev)
     };
+    // The PC's sound, while the tablet wants it.
+    let mut pc_audio: Option<crate::pcaudio::PcAudio> = None;
+    let audio_tx = std::sync::Mutex::new(tx.clone());
+    let audio_tx = Arc::new(audio_tx);
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
@@ -786,6 +792,29 @@ fn read_loop(
                 media(crate::media::MediaEvent::MicState(s));
                 continue;
             }
+            Message::PcAudioState(s) => {
+                if !s.on {
+                    pc_audio = None;
+                } else if !pc_audio.as_ref().is_some_and(|a| a.is_running()) {
+                    // Stop a failed one first.
+                    let _ = pc_audio.take();
+                    let tx = audio_tx.clone();
+                    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    pc_audio = Some(crate::pcaudio::PcAudio::start(Box::new(move |m| {
+                        // About half a second of sound waiting on a slow
+                        // network: drop frames instead of adding delay.
+                        if matches!(m, Message::PcAudio { .. })
+                            && queued.load(Ordering::Relaxed) > 24
+                        {
+                            return true;
+                        }
+                        queued.fetch_add(1, Ordering::Relaxed);
+                        let Ok(tx) = tx.lock() else { return false };
+                        tx.send(Incoming::Audio(m, queued.clone())).is_ok()
+                    })));
+                }
+                continue;
+            }
             Message::MicAudio { pcm, .. } => {
                 // At most a second of 48 kHz stereo per packet.
                 if pcm.len() <= 48_000 * 4 {
@@ -847,6 +876,11 @@ fn stream_loop<W: Write>(
                     answered = true;
                 }
                 Incoming::KeyframeRequest => encoder.force_keyframe(),
+                Incoming::Audio(m, queued) => {
+                    queued.fetch_sub(1, Ordering::Relaxed);
+                    write_message(writer, &m)?;
+                    answered = true;
+                }
                 Incoming::Notice(t) => {
                     write_message(writer, &Message::Notice(t))?;
                     answered = true;

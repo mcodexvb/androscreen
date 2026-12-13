@@ -118,6 +118,12 @@ pub mod msg_type {
     pub const MIC_STATE: u8 = 0x83;
     /// Client -> host: pts u64 BE (µs), then 16-bit little-endian PCM.
     pub const MIC_AUDIO: u8 = 0x85;
+    /// Client -> host, JSON [`super::CaptureState`]: play the PC's sound on the tablet, or stop.
+    pub const PC_AUDIO_STATE: u8 = 0x86;
+    /// Host -> client, JSON [`super::AudioConfig`]: the PC's sound starts in this format.
+    pub const PC_AUDIO_CONFIG: u8 = 0x87;
+    /// Host -> client: pts u64 BE (µs), then one raw AAC frame.
+    pub const PC_AUDIO: u8 = 0x88;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -634,7 +640,19 @@ pub struct AppContext {
     pub slideshow: bool,
 }
 
-/// The phone's camera or microphone stream started (`on`) or stopped.
+/// Format of the PC's sound sent to the tablet.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioConfig {
+    /// "aac" (AAC-LC, raw frames).
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// The AAC AudioSpecificConfig (codec-specific data for the decoder).
+    pub asc: Vec<u8>,
+}
+
+/// The phone's camera or microphone stream started (`on`) or stopped; also
+/// the tablet asking for the PC's sound.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CaptureState {
     pub on: bool,
@@ -714,6 +732,12 @@ pub enum Message {
         pts_us: u64,
         pcm: Vec<u8>,
     },
+    PcAudioState(CaptureState),
+    PcAudioConfig(AudioConfig),
+    PcAudio {
+        pts_us: u64,
+        data: Vec<u8>,
+    },
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -769,6 +793,20 @@ impl Message {
                 p.extend_from_slice(&pts_us.to_be_bytes());
                 p.extend_from_slice(pcm);
                 (MIC_AUDIO, p)
+            }
+            Message::PcAudioState(c) => (
+                PC_AUDIO_STATE,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::PcAudioConfig(c) => (
+                PC_AUDIO_CONFIG,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::PcAudio { pts_us, data } => {
+                let mut p = Vec::with_capacity(8 + data.len());
+                p.extend_from_slice(&pts_us.to_be_bytes());
+                p.extend_from_slice(data);
+                (PC_AUDIO, p)
             }
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
@@ -850,6 +888,21 @@ impl Message {
                 Message::MicAudio {
                     pts_us: u64::from_be_bytes(payload[..8].try_into().unwrap()),
                     pcm: payload[8..].to_vec(),
+                }
+            }
+            PC_AUDIO_STATE => {
+                Message::PcAudioState(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            PC_AUDIO_CONFIG => {
+                Message::PcAudioConfig(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            PC_AUDIO => {
+                if payload.len() < 8 {
+                    return Err(invalid("audio packet too short"));
+                }
+                Message::PcAudio {
+                    pts_us: u64::from_be_bytes(payload[..8].try_into().unwrap()),
+                    data: payload[8..].to_vec(),
                 }
             }
             INK => match InkEvent::decode(payload) {
@@ -1000,6 +1053,16 @@ mod tests {
         roundtrip(Message::MicAudio {
             pts_us: 20_000,
             pcm: vec![1, 2, 3, 4],
+        });
+        roundtrip(Message::PcAudioConfig(AudioConfig {
+            codec: "aac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            asc: vec![0x11, 0x90],
+        }));
+        roundtrip(Message::PcAudio {
+            pts_us: 21_333,
+            data: vec![0x21, 0, 3],
         });
         roundtrip(Message::AppContext(AppContext {
             exe: "powerpnt.exe".into(),
