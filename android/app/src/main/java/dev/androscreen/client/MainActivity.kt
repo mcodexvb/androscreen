@@ -70,7 +70,7 @@ class MainActivity : Activity(), Session.Ui {
     private lateinit var cancelButton: Button
 
     private lateinit var gestures: Gestures
-    private var inputMode = Settings.InputMode.TOUCH
+    private var inputMode = Settings.InputMode.TRACKPAD
     private var inPip = false
     private var lastRtt = -1L
 
@@ -92,6 +92,7 @@ class MainActivity : Activity(), Session.Ui {
         }
         gestures = Gestures(MouseOut, HandlerScheduler(handler), dp)
         gestures.speed = settings.trackpadSpeed
+        gestures.mode = Gestures.Mode.TRACKPAD
         buildUi()
         setContentView(root)
         // Re-fit the video whenever the available area changes (bars, rotation, picture-in-picture).
@@ -236,7 +237,7 @@ class MainActivity : Activity(), Session.Ui {
         for (m in Settings.InputMode.entries) {
             val b = button(m.label) { setInputMode(m); showToolbar() }
             modeButtons[m] = b
-            add(b, if (m == Settings.InputMode.TRACKPAD) 16f else 4f)
+            add(b, if (m == Settings.InputMode.entries.last()) 16f else 4f)
         }
         add(button("Keyboard") { keyboard.toggle(); hideToolbar() })
         add(button("Minimize") { minimize() })
@@ -489,13 +490,11 @@ class MainActivity : Activity(), Session.Ui {
     private fun setInputMode(m: Settings.InputMode) {
         inputMode = m
         settings.inputMode = m
-        gestures.mode = if (m == Settings.InputMode.TRACKPAD) Gestures.Mode.TRACKPAD else Gestures.Mode.MOUSE
         updateModeButtons()
         updateStats()
     }
 
     private fun updateModeButtons() {
-        gestures.mode = if (inputMode == Settings.InputMode.TRACKPAD) Gestures.Mode.TRACKPAD else Gestures.Mode.MOUSE
         for ((m, b) in modeButtons) b.background = rounded(if (m == inputMode) ACCENT else SURFACE_2, 10f)
     }
 
@@ -504,13 +503,12 @@ class MainActivity : Activity(), Session.Ui {
             orientation = LinearLayout.VERTICAL
             setPadding(px(24f), px(12f), px(24f), 0)
         }
-        box.addView(label("Touch on the PC's screen acts as", 13f))
+        box.addView(label("Fingers on the PC's screen act as (the pen is always a pen)", 13f))
         val modes = RadioGroup(this)
         val ids = mutableMapOf<Int, Settings.InputMode>()
         val descriptions = mapOf(
-            Settings.InputMode.TOUCH to "Touch: like a touchscreen; the pen works in every mode",
-            Settings.InputMode.MOUSE to "Mouse: tap to click, long-press for right-click, two fingers to scroll",
-            Settings.InputMode.TRACKPAD to "Trackpad: slide to move the pointer, tap to click",
+            Settings.InputMode.TRACKPAD to "Trackpad: slide to move the pointer, tap to click, two fingers to scroll",
+            Settings.InputMode.TOUCH to "Touch: like a touchscreen",
         )
         for (m in Settings.InputMode.entries) {
             val rb = RadioButton(this).apply {

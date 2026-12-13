@@ -6,12 +6,13 @@ import android.content.Context
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("androscreen", Context.MODE_PRIVATE)
 
-    enum class InputMode(val label: String) { TOUCH("Touch"), MOUSE("Mouse"), TRACKPAD("Trackpad") }
+    /** Fingers work as a laptop trackpad (default) or as a touchscreen. The pen is always a pen. */
+    enum class InputMode(val label: String) { TRACKPAD("Trackpad"), TOUCH("Touch") }
 
     var inputMode: InputMode
-        get() = runCatching { InputMode.valueOf(prefs.getString("input_mode", "TOUCH")!!) }
-            .getOrDefault(InputMode.TOUCH)
-        set(v) = prefs.edit().putString("input_mode", v.name).apply()
+        get() = runCatching { InputMode.valueOf(prefs.getString("input_mode_v2", "TRACKPAD")!!) }
+            .getOrDefault(InputMode.TRACKPAD)
+        set(v) = prefs.edit().putString("input_mode_v2", v.name).apply()
 
     /** How much data the video may use. Null values let the PC's setting decide. */
     enum class Quality(val label: String, val maxKbps: Int?, val maxFps: Int?) {
