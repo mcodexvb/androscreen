@@ -98,7 +98,16 @@
               <option value="25000">Best (25 Mbit/s)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="encoder">Encoder</label>
+            <select id="encoder">
+              <option value="auto">Automatic</option>
+              <option value="hardware">Graphics card</option>
+              <option value="software">Software</option>
+            </select>
+          </div>
         </div>
+        <p class="hint" id="encoder-info">Automatic uses the graphics card's video encoder when there is one: less CPU and a sharper picture.</p>
       </div>
       <div class="card">
         <label class="switch"><span>Let touch and pen on the tablet control this PC</span>
@@ -126,6 +135,12 @@
           <input type="checkbox" id="wifi"></label>
         <label class="switch"><span>Let tablets on this network find this PC</span>
           <input type="checkbox" id="discovery"></label>
+        <label class="switch"><span>Allow paired tablets from the internet<small>Direct connection, no relay servers. New tablets still pair only on this network.</small></span>
+          <input type="checkbox" id="internet"></label>
+        <div class="sub-block hidden" id="internet-box">
+          <p class="hint" id="internet-status"></p>
+          <p class="hint">Rescan the code on Home with the tablet while it is on this network, so it learns these addresses.</p>
+        </div>
         <div class="sub-block">
           <p class="hint">On a phone's hotspot or this PC's Mobile hotspot, Windows often treats the network as public and blocks AndroScreen.</p>
           <div class="inline"><button id="allow-networks">Allow on all networks</button> <span class="hint" id="allow-result"></span></div>

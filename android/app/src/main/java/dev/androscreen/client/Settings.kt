@@ -90,17 +90,31 @@ class Settings(context: Context) {
         get() = prefs.getString("host", "127.0.0.1") ?: "127.0.0.1"
         set(v) = prefs.edit().putString("host", v).apply()
 
-    data class LastPc(val address: String, val port: Int, val name: String)
+    data class LastPc(val address: String, val port: Int, val name: String, val fingerprint: String? = null)
+
+    /** Where a paired PC can be reached from the internet (from its QR code). */
+    fun internetAddresses(fingerprint: String): List<QrLink.Endpoint> =
+        prefs.getString("internet_$fingerprint", null)?.split(',')
+            ?.mapNotNull { QrLink.Endpoint.parse(it) }.orEmpty()
+
+    fun setInternetAddresses(fingerprint: String, list: List<QrLink.Endpoint>) {
+        val e = prefs.edit()
+        if (list.isEmpty()) e.remove("internet_$fingerprint")
+        else e.putString("internet_$fingerprint", list.joinToString(","))
+        e.apply()
+    }
 
     var lastPc: LastPc?
         get() {
             val a = prefs.getString("last_address", null) ?: return null
-            return LastPc(a, prefs.getInt("last_port", Protocol.DEFAULT_PORT), prefs.getString("last_name", a) ?: a)
+            return LastPc(a, prefs.getInt("last_port", Protocol.DEFAULT_PORT), prefs.getString("last_name", a) ?: a,
+                prefs.getString("last_fingerprint", null))
         }
         set(v) {
             val e = prefs.edit()
             if (v == null) e.remove("last_address") else {
                 e.putString("last_address", v.address).putInt("last_port", v.port).putString("last_name", v.name)
+                if (v.fingerprint == null) e.remove("last_fingerprint") else e.putString("last_fingerprint", v.fingerprint)
             }
             e.apply()
         }

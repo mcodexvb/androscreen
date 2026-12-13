@@ -8,11 +8,14 @@ pub mod approve;
 mod capture;
 mod convert;
 mod discovery;
-mod encoder;
+pub mod encoder;
 mod extend;
+#[cfg(windows)]
+mod hwenc;
 pub mod identity;
 mod ink;
 mod input;
+mod internet;
 mod media;
 pub mod server;
 pub mod service;
@@ -79,6 +82,10 @@ pub struct Args {
     #[arg(long, default_value_t = 8000)]
     pub bitrate_kbps: u32,
 
+    /// Video encoder: auto uses the GPU's hardware encoder when there is one.
+    #[arg(long, value_enum, default_value_t = encoder::EncoderKind::Auto)]
+    pub encoder: encoder::EncoderKind,
+
     /// Cap for the longer side of the video, in pixels.
     #[arg(long, default_value_t = 2560)]
     pub max_size: u32,
@@ -94,6 +101,11 @@ pub struct Args {
     /// Don't share the clipboard with the phone.
     #[arg(long)]
     pub no_clipboard: bool,
+
+    /// Let paired tablets connect from the internet: listen on IPv6 too and
+    /// ask the router to open the port (UPnP). Pairing stays local-only.
+    #[arg(long)]
+    pub internet: bool,
 
     /// Don't answer LAN discovery broadcasts (phones must type the address).
     #[arg(long)]

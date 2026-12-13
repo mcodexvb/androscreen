@@ -70,6 +70,8 @@ class StreamClient(
     val portNumber: Int get() = port
     /** The PC's name once known (paired PCs, or after pairing). */
     @Volatile var hostName: String? = null
+    /** The PC's certificate fingerprint (hex), once the TLS handshake is done. */
+    @Volatile var peerFingerprint: String? = null
         private set
 
     private val running = AtomicBoolean(false)
@@ -234,6 +236,7 @@ class StreamClient(
             if (expectedFingerprint != null && expectedFingerprint != fingerprint) {
                 throw SetupException("The computer at $host isn't the PC from the QR code. Scan the code again.")
             }
+            peerFingerprint = fingerprint
             val known = paired.get(fingerprint)
             hostName = known?.name
             val input = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))

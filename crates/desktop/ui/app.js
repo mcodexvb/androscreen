@@ -85,6 +85,7 @@ function render() {
     sel.value = s.settings.display;
   }
   set($("fps"), (el) => el.value = String(s.settings.fps));
+  set($("encoder"), (el) => el.value = s.settings.encoder || "auto");
   set($("bitrate"), (el) => {
     el.value = String(s.settings.bitrate_kbps);
     if (el.value !== String(s.settings.bitrate_kbps)) {
@@ -98,6 +99,18 @@ function render() {
   $("wifi").checked = s.settings.wifi;
   $("discovery").checked = s.settings.discovery;
   $("discovery").disabled = !s.settings.wifi;
+  $("internet").checked = s.settings.internet;
+  $("internet").disabled = !s.settings.wifi;
+  $("internet-box").classList.toggle("hidden", !(s.settings.internet && s.settings.wifi));
+  {
+    const st = s.status;
+    let msg;
+    if (!st.listening) msg = "Starts when sharing is on.";
+    else if (st.internet.length) msg = "Reachable at " + st.internet.join(", ") + (st.upnp ? " (router port opened automatically)." : ".");
+    else msg = "Looking for a way in…";
+    if (st.internet_note) msg += " " + st.internet_note;
+    text($("internet-status"), msg);
+  }
   $("usb").checked = s.settings.usb;
   set($("adb-path"), (el) => el.value = s.settings.adb_path);
   set($("port"), (el) => el.value = s.settings.port);
@@ -195,6 +208,7 @@ function wire() {
   $("display").onchange = (e) => save({ display: Number(e.target.value) });
   $("fps").onchange = (e) => save({ fps: Number(e.target.value) });
   $("bitrate").onchange = (e) => save({ bitrate_kbps: Number(e.target.value) });
+  $("encoder").onchange = (e) => save({ encoder: e.target.value });
   $("allow-input").onchange = (e) => save({ allow_input: e.target.checked });
   $("share-clipboard").onchange = (e) => save({ share_clipboard: e.target.checked });
   window.__TAURI__.event.listen("send-result", (e) => text($("send-result"), e.payload));
@@ -205,6 +219,7 @@ function wire() {
   };
   $("wifi").onchange = (e) => save({ wifi: e.target.checked });
   $("discovery").onchange = (e) => save({ discovery: e.target.checked });
+  $("internet").onchange = (e) => save({ internet: e.target.checked });
   $("usb").onchange = (e) => save({ usb: e.target.checked });
   $("allow-networks").onclick = async () => {
     const out = $("allow-result");

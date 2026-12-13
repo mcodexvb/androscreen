@@ -38,6 +38,11 @@ pub struct Settings {
     pub start_sharing_on_launch: bool,
     /// Optional password a new tablet must enter to pair. Empty: none.
     pub pair_password: String,
+    /// "auto" (GPU encoder when available), "hardware" or "software".
+    pub encoder: String,
+    /// Let paired tablets connect from the internet (IPv6 and a router port
+    /// opened with UPnP). New tablets still pair only on the local network.
+    pub internet: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +67,8 @@ impl Default for Settings {
             port: 27183,
             start_sharing_on_launch: true,
             pair_password: String::new(),
+            encoder: "auto".into(),
+            internet: false,
         }
     }
 }
@@ -118,6 +125,14 @@ impl Settings {
         }
         if !self.discovery {
             a.push("--no-discovery".into());
+        }
+        let encoder = match self.encoder.as_str() {
+            "hardware" | "software" => self.encoder.as_str(),
+            _ => "auto",
+        };
+        a.push(format!("--encoder={encoder}"));
+        if self.internet && self.wifi {
+            a.push("--internet".into());
         }
         if !self.pair_password.is_empty() {
             // One argument, so a password starting with "-" isn't read as a flag.

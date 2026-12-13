@@ -178,6 +178,11 @@ fn serve(
     device_out: &mut Option<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
+    // Tablets reaching the PC from the internet may only log in, never pair.
+    let local = stream
+        .peer_addr()
+        .map(|a| crate::internet::is_local(a.ip()))
+        .unwrap_or(false);
     // A small send buffer: when the network is slow, sending blocks within
     // a fraction of a second instead of seconds of video piling up, and the
     // adaptive quality (adapt.rs) sees it and backs off.
@@ -206,7 +211,7 @@ fn serve(
     }
     guard.set_timeout(Some(PAIRING_TIMEOUT));
     let password = args.pair_password.as_deref().filter(|p| !p.is_empty());
-    let device = authorize(&hello, &mut reader, &mut writer, host, ctl, password)?;
+    let device = authorize(&hello, &mut reader, &mut writer, host, ctl, password, local)?;
     guard.set_timeout(None);
     // One streaming session at a time: wait for the current one to end.
     let _session = session.lock().unwrap_or_else(|p| p.into_inner());
@@ -293,7 +298,8 @@ fn serve(
         extend: virtual_monitor.is_some(),
     });
 
-    let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
+    let mut encoder = H264Encoder::new(args.encoder, width, height, args.fps, args.bitrate_kbps)?;
+    log::info!("video encoder: {}", encoder.describe());
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
@@ -380,11 +386,21 @@ fn authorize<R: Read, W: Write>(
     host: &Host,
     ctl: &Control,
     password: Option<&str>,
+    local: bool,
 ) -> Result<String> {
     if let Some(device) = hello.token.as_deref().and_then(|t| host.paired.find(t)) {
         if !hello.pair {
             if let Some(key) = &device.device_key {
                 prove_device(key, reader, writer, host)?;
+            } else if !local {
+                send_error(
+                    writer,
+                    "Pair this tablet again on the same network before connecting over the internet.",
+                );
+                bail!(
+                    "\"{}\" has no device key; refused over the internet",
+                    device.name
+                );
             } else {
                 log::info!(
                     "\"{}\" was paired by an older app without a device key; pair it again for \
@@ -397,6 +413,13 @@ fn authorize<R: Read, W: Write>(
             }
             return Ok(device.name);
         }
+    }
+    if !local {
+        send_error(
+            writer,
+            "New tablets can only pair on the same network as this PC.",
+        );
+        bail!("pairing refused: the tablet is not on the local network");
     }
     // One pairing at a time. Paired tablets never wait for this, so a
     // stranger keeping a pairing open can only block other new pairings.
@@ -876,7 +899,8 @@ fn stream_loop<W: Write>(
                             source_size.0,
                             source_size.1
                         );
-                        *encoder = H264Encoder::new(nw, nh, adapt.fps(), adapt.kbps())?;
+                        *encoder =
+                            H264Encoder::new(args.encoder, nw, nh, adapt.fps(), adapt.kbps())?;
                         (w, h) = (nw, nh);
                         i420 = vec![0u8; (w * h * 3 / 2) as usize];
                         write_message(
@@ -1081,6 +1105,7 @@ mod tests {
             &host,
             &ctl,
             Some(pc_password),
+            true,
         );
         let answer = phone.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -1154,7 +1179,7 @@ mod tests {
             max_fps: None,
             device_key: None,
         };
-        let r = authorize(&hello, &mut reader, &mut sock, &host, &ctl, None);
+        let r = authorize(&hello, &mut reader, &mut sock, &host, &ctl, None, true);
         drop(sock);
         drop(reader);
         phone.join().unwrap();

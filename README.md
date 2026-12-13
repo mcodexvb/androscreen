@@ -84,6 +84,26 @@ Run `androscreen` (it listens on all networks by default; allow it through
 Windows Firewall when asked). Open the app on the phone: PCs on the same Wi-Fi
 appear in a list. Tap one.
 
+### From anywhere over the internet
+
+No relay servers: the tablet connects straight to the PC. Turn on
+**Connection > Allow paired tablets from the internet** in the desktop app
+(or pass `--internet`). The PC then:
+
+- listens on IPv6 as well, which many home and mobile networks route directly;
+- asks the router to forward its port with UPnP, and learns the public IPv4 address
+  (from the router, or a public STUN server if UPnP is off).
+
+Scan the QR code on Home once while the tablet is on the same network; the code
+carries these addresses. Later, "Connect to <PC>" tries the local network first
+and then the internet addresses.
+
+Only tablets that already paired (and have a device key) can log in from the
+internet. Pairing a new tablet works only on the local network, so strangers
+can't even start it. If the router has no UPnP and the network has no IPv6,
+forward the port by hand or use a VPN such as Tailscale. Mobile carriers that put
+the PC behind their own NAT (CGNAT) block incoming IPv4; IPv6 usually still works.
+
 ### Security and pairing
 
 Every connection, USB or Wi-Fi, is encrypted with TLS. The first time a phone
@@ -259,6 +279,17 @@ Phone app (JDK 17 and the Android SDK, or just open `android/` in Android Studio
 cd android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## Video encoding
+
+On Windows, AndroScreen uses the graphics card's own H.264 encoder (AMD,
+Intel or NVIDIA, through Media Foundation) when there is one. It uses far less
+CPU than software encoding and gives a sharper picture at the same bitrate.
+It is set up for low delay: no B-frames, constant bitrate, and the bitrate
+follows the network. If the hardware encoder is missing or fails, the app
+switches to OpenH264 (software) by itself. Choose it in the PC app under
+**Display > Encoder**, or with `--encoder auto|hardware|software`. The
+Activity page shows which one is in use.
 
 ## Known limitations
 

@@ -1,8 +1,9 @@
 //! H.264 encoding.
 //!
-//! Milestone 1 uses OpenH264 (software, built from source) because it works the
-//! same on Windows and Linux and needs no drivers. A hardware encoder (Media
-//! Foundation / NVENC / QSV / AMF) is planned to replace it for lower CPU use.
+//! On Windows the GPU's hardware encoder is used when there is one (see
+//! hwenc.rs): far less CPU and better quality per bit. OpenH264 (software,
+//! built from source) is the fallback everywhere, and takes over by itself
+//! if the hardware encoder fails mid-stream.
 
 use anyhow::{Context, Result};
 use openh264::encoder::{
@@ -11,13 +12,137 @@ use openh264::encoder::{
 use openh264::formats::YUVSlices;
 use openh264::OpenH264API;
 
+/// Which encoder to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum EncoderKind {
+    /// Hardware if available, otherwise software.
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
 pub struct H264Encoder {
+    #[cfg(windows)]
+    hw: Option<crate::hwenc::HwEncoder>,
+    soft: Option<SoftEncoder>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    kbps: u32,
+}
+
+impl H264Encoder {
+    pub fn new(
+        kind: EncoderKind,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self> {
+        let mut e = Self {
+            #[cfg(windows)]
+            hw: None,
+            soft: None,
+            width,
+            height,
+            fps,
+            kbps: bitrate_kbps,
+        };
+        #[cfg(windows)]
+        if kind != EncoderKind::Software {
+            match crate::hwenc::HwEncoder::new(width, height, fps, bitrate_kbps) {
+                Ok(h) => e.hw = Some(h),
+                Err(err) if kind == EncoderKind::Hardware => return Err(err),
+                Err(err) => log::info!("no hardware encoder ({err:#}); using software"),
+            }
+        }
+        #[cfg(not(windows))]
+        if kind == EncoderKind::Hardware {
+            anyhow::bail!("hardware encoding is only supported on Windows");
+        }
+        if !e.is_hardware() {
+            e.soft = Some(SoftEncoder::new(width, height, fps, bitrate_kbps)?);
+        }
+        Ok(e)
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        #[cfg(windows)]
+        return self.hw.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Short description for logs and the status line.
+    pub fn describe(&self) -> String {
+        #[cfg(windows)]
+        if let Some(h) = &self.hw {
+            return format!("hardware ({})", h.name);
+        }
+        "software (OpenH264)".into()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()> {
+        self.kbps = bitrate_kbps;
+        self.fps = fps;
+        #[cfg(windows)]
+        if let Some(h) = &mut self.hw {
+            // The frame rate follows the frames we send; only the bitrate changes.
+            return h.set_bitrate(bitrate_kbps);
+        }
+        match &mut self.soft {
+            Some(s) => s.set_rate(bitrate_kbps, fps),
+            None => Ok(()),
+        }
+    }
+
+    pub fn force_keyframe(&mut self) {
+        #[cfg(windows)]
+        if let Some(h) = &mut self.hw {
+            h.force_keyframe();
+            return;
+        }
+        if let Some(s) = &mut self.soft {
+            s.force_keyframe();
+        }
+    }
+
+    pub fn encode(&mut self, i420: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(windows)]
+        if let Some(h) = &mut self.hw {
+            match h.encode(i420) {
+                Ok(au) => return Ok(au),
+                Err(e) => {
+                    log::warn!("hardware encoder failed ({e:#}); switching to software");
+                    self.hw = None;
+                    self.soft = Some(SoftEncoder::new(
+                        self.width,
+                        self.height,
+                        self.fps,
+                        self.kbps,
+                    )?);
+                }
+            }
+        }
+        match &mut self.soft {
+            Some(s) => s.encode(i420),
+            None => anyhow::bail!("no encoder"),
+        }
+    }
+}
+
+pub struct SoftEncoder {
     inner: Encoder,
     width: u32,
     height: u32,
 }
 
-impl H264Encoder {
+impl SoftEncoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
@@ -38,10 +163,6 @@ impl H264Encoder {
             width,
             height,
         })
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 
     /// Changes the target bitrate and frame rate on the fly, without a new
@@ -97,7 +218,7 @@ mod tests {
     #[test]
     fn first_frame_is_idr_with_parameter_sets() {
         let (w, h) = (320, 240);
-        let mut enc = H264Encoder::new(w, h, 30, 2000).unwrap();
+        let mut enc = SoftEncoder::new(w, h, 30, 2000).unwrap();
         let frame = vec![128u8; (w * h * 3 / 2) as usize];
         let au = enc.encode(&frame).unwrap();
         let (params, rest, idr) = split_parameter_sets(&au);
@@ -116,7 +237,7 @@ mod tests {
     #[test]
     fn rate_changes_without_a_keyframe() {
         let (w, h) = (320, 240);
-        let mut enc = H264Encoder::new(w, h, 30, 2000).unwrap();
+        let mut enc = SoftEncoder::new(w, h, 30, 2000).unwrap();
         let frame = vec![128u8; (w * h * 3 / 2) as usize];
         enc.encode(&frame).unwrap();
         enc.set_rate(500, 15).unwrap();
