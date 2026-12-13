@@ -13,12 +13,13 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
-    VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
@@ -26,9 +27,10 @@ use windows::Win32::UI::Input::Pointer::{
     POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetCursorPos, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE,
-    PEN_MASK_PRESSURE, PT_PEN, PT_TOUCH, TOUCH_FLAG_NONE, TOUCH_MASK_CONTACTAREA,
-    TOUCH_MASK_PRESSURE,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, PEN_FLAG_BARREL, PEN_FLAG_ERASER,
+    PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_FLAG_NONE,
+    TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
 };
 
 /// Half the side of the reported finger contact area, in pixels.
@@ -167,7 +169,14 @@ impl Injector for WindowsInjector {
                 },
             },
         };
-        unsafe { InjectSyntheticPointerInput(self.pen, &[info]) }.context("injecting pen")
+        unsafe { InjectSyntheticPointerInput(self.pen, &[info]) }.context("injecting pen")?;
+        if !s.flags.in_range {
+            // Windows hides the mouse pointer while a pen is in use and only
+            // shows it again on mouse input. Once the pen leaves, put the
+            // pointer where the pen was and show it.
+            show_pointer_at(s.x, s.y)?;
+        }
+        Ok(())
     }
 
     fn mouse(&mut self, a: MouseAction) -> Result<()> {
@@ -268,6 +277,31 @@ fn send(inputs: &[INPUT]) -> Result<()> {
             .context("SendInput was blocked"));
     }
     Ok(())
+}
+
+/// Moves the pointer to (x, y) in physical desktop pixels and makes sure it
+/// is visible. SetCursorPos alone doesn't count as mouse input, so after the
+/// pen or touch Windows would keep the pointer hidden; a real (injected)
+/// mouse move shows it. SetCursorPos afterwards lands on the exact pixel,
+/// which the 0..65535 scale of an absolute move can miss by one.
+fn show_pointer_at(x: i32, y: i32) -> Result<()> {
+    let (left, top, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
+    };
+    let nx = (i64::from(x - left) * 65535 / i64::from(w - 1)).clamp(0, 65535) as i32;
+    let ny = (i64::from(y - top) * 65535 / i64::from(h - 1)).clamp(0, 65535) as i32;
+    send(&[mouse_input(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        nx,
+        ny,
+        0,
+    )])?;
+    unsafe { SetCursorPos(x, y) }.context("moving the pointer")
 }
 
 fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
@@ -386,13 +420,11 @@ impl WindowsInjector {
         match a {
             // The process is per-monitor DPI aware, so these are physical
             // desktop pixels, the same space the capture reports.
-            MouseAction::MoveTo(x, y) => {
-                unsafe { SetCursorPos(x, y) }.context("moving the pointer")
-            }
+            MouseAction::MoveTo(x, y) => show_pointer_at(x, y),
             MouseAction::MoveBy(dx, dy) => {
                 let mut p = POINT::default();
                 unsafe { GetCursorPos(&mut p) }.context("reading the pointer position")?;
-                unsafe { SetCursorPos(p.x + dx, p.y + dy) }.context("moving the pointer")
+                show_pointer_at(p.x + dx, p.y + dy)
             }
             MouseAction::Button(b, down) => {
                 if down {
