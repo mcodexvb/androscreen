@@ -285,7 +285,9 @@ fn save_settings(app: AppHandle, state: State<'_, App>, settings: Settings) -> R
     };
     if restart {
         log::info!("settings changed; restarting sharing");
-        start_sharing(&app);
+        // Commands run on the UI thread, and stopping waits for the server
+        // thread, which itself needs the UI thread (tray updates). Do it elsewhere.
+        std::thread::spawn(move || start_sharing(&app));
     } else {
         changed(&app);
     }
@@ -294,11 +296,14 @@ fn save_settings(app: AppHandle, state: State<'_, App>, settings: Settings) -> R
 
 #[tauri::command]
 fn set_sharing(app: AppHandle, on: bool) {
-    if on {
-        start_sharing(&app);
-    } else {
-        stop_sharing(&app);
-    }
+    // Not on the UI thread: see save_settings.
+    std::thread::spawn(move || {
+        if on {
+            start_sharing(&app);
+        } else {
+            stop_sharing(&app);
+        }
+    });
 }
 
 #[tauri::command]
