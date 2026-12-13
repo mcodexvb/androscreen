@@ -3,6 +3,7 @@
 use crate::capture;
 use crate::convert::{bgra_to_i420, fit_size};
 use crate::encoder::H264Encoder;
+use crate::extend::VirtualMonitor;
 use crate::input;
 use crate::Args;
 use androscreen_protocol::h264::split_parameter_sets;
@@ -73,7 +74,15 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     );
     stream.set_read_timeout(None)?;
 
-    let mut source = capture::open(args)?;
+    // In extend mode the virtual monitor lives as long as this session.
+    let virtual_monitor = if args.extend && args.source == crate::SourceKind::Screen {
+        let (w, h) = (hello.screen_width & !1, hello.screen_height & !1);
+        log::info!("extend mode: creating a {w}x{h} monitor for the phone");
+        Some(VirtualMonitor::create(w, h, args.keep_display)?)
+    } else {
+        None
+    };
+    let mut source = capture::open(args, virtual_monitor.as_ref().map(|v| v.device_name()))?;
     let (width, height) = fit_size(
         source.size(),
         (hello.screen_width, hello.screen_height),
@@ -121,6 +130,9 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     );
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = reader_thread.join();
+    // Stop capturing before the virtual monitor goes away.
+    drop(source);
+    drop(virtual_monitor);
     result
 }
 

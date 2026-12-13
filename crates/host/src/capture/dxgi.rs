@@ -97,8 +97,17 @@ fn set_dpi_awareness() {
     }
 }
 
+/// Which monitor to capture.
+#[derive(Clone)]
+pub enum Target {
+    /// Position in `--list-displays` order.
+    Index(usize),
+    /// GDI device name such as `\\.\DISPLAY3` (used for the virtual monitor).
+    Device(String),
+}
+
 pub struct DesktopDuplication {
-    display: usize,
+    target: Target,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
@@ -111,14 +120,22 @@ pub struct DesktopDuplication {
 }
 
 impl DesktopDuplication {
-    pub fn new(display: usize) -> Result<Self> {
+    pub fn new(target: Target) -> Result<Self> {
         set_dpi_awareness();
         let outputs = enumerate_outputs()?;
-        let info = outputs
-            .into_iter()
-            .nth(display)
-            .ok_or_else(|| anyhow!("no monitor with index {display}; run with --list-displays"))?;
-        log::info!("capturing display {display}: {}", describe(&info.desc));
+        let info = match &target {
+            Target::Index(i) => outputs
+                .into_iter()
+                .nth(*i)
+                .ok_or_else(|| anyhow!("no monitor with index {i}; run with --list-displays"))?,
+            Target::Device(name) => outputs
+                .into_iter()
+                .find(|o| {
+                    String::from_utf16_lossy(&o.desc.DeviceName).trim_end_matches('\0') == name
+                })
+                .ok_or_else(|| anyhow!("monitor {name} not found"))?,
+        };
+        log::info!("capturing {}", describe(&info.desc));
 
         let (device, context) = unsafe {
             let mut device = None;
@@ -141,7 +158,7 @@ impl DesktopDuplication {
         let r = info.desc.DesktopCoordinates;
         let (width, height) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
         Ok(Self {
-            display,
+            target,
             device,
             context,
             dup,
@@ -163,7 +180,7 @@ impl DesktopDuplication {
     /// etc. Re-open the same output when that happens.
     fn reopen(&mut self) -> Result<()> {
         log::warn!("desktop duplication lost (mode change, lock screen or UAC); reopening");
-        let fresh = Self::new(self.display)?;
+        let fresh = Self::new(self.target.clone())?;
         if (fresh.width, fresh.height) != (self.width, self.height) {
             bail!("monitor resolution changed; reconnect the phone to restart the stream");
         }
