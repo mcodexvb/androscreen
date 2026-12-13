@@ -124,7 +124,11 @@ fn serve(
     let mut writer = BufWriter::new(tls_writer);
 
     let hello = match read_message(&mut reader)? {
-        Some(Message::Hello(h)) => h,
+        Some(Message::Hello(mut h)) => {
+            // Shown in the pairing dialog and stored in paired.json.
+            h.device_name = crate::identity::clean_device_name(&h.device_name);
+            h
+        }
         Some(other) => bail!("expected Hello, got {other:?}"),
         None => return Ok(()),
     };

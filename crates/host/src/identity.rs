@@ -97,6 +97,26 @@ pub fn computer_name() -> String {
         .unwrap_or_else(|| "PC".to_string())
 }
 
+/// A phone's self-reported name, made safe to show: no control or
+/// bidirectional-override characters (which can make "evil" read as "live"
+/// in the pairing dialog), at most 40 characters, never empty.
+pub fn clean_device_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .take(40)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "Unnamed device".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PairedDevice {
     pub name: String,
@@ -195,6 +215,14 @@ mod tests {
         let mut raw = [0u8; 8];
         getrandom::fill(&mut raw).unwrap();
         std::env::temp_dir().join(format!("androscreen-test-{}", to_hex(&raw)))
+    }
+
+    #[test]
+    fn device_names_are_cleaned() {
+        assert_eq!(clean_device_name("Tab S6 Lite"), "Tab S6 Lite");
+        assert_eq!(clean_device_name("a\u{202E}lave\nb"), "alaveb");
+        assert_eq!(clean_device_name("  \u{200B} "), "Unnamed device");
+        assert_eq!(clean_device_name(&"x".repeat(100)).len(), 40);
     }
 
     #[test]

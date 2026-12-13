@@ -296,10 +296,12 @@ class StreamClient(
         val fpBytes = fingerprint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val code = Pairing.format(Pairing.code(fpBytes, reveal.payload, phoneNonce))
         val previous = paired.fingerprintAt(host)
-        // A scanned QR code already proved this is the right PC, so the
-        // phone doesn't need to compare codes; the PC still asks to accept.
-        val ok = fingerprint == expectedFingerprint ||
-            listener.confirmPairing(code, previous != null && previous != fingerprint)
+        // Always show the code, even after a QR scan. The QR code proves to
+        // the phone that it reached the right PC, but the PC can only tell
+        // this phone from another device on the network asking at the same
+        // moment if the person compares the codes; without a code on the
+        // phone they would accept the PC's prompt blindly.
+        val ok = listener.confirmPairing(code, previous != null && previous != fingerprint)
         synchronized(o) {
             Protocol.write(o, Protocol.PAIR_CONFIRM, byteArrayOf(if (ok) 1 else 0))
             o.flush()
