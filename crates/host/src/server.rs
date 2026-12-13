@@ -7,13 +7,14 @@ use crate::encoder::H264Encoder;
 use crate::extend::VirtualMonitor;
 use crate::identity::{Identity, PairedDevices};
 use crate::input;
-use crate::{discovery, tls, Args};
+use crate::service::{Control, Event, LogObserver, Service};
+use crate::{tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
     pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, TouchEvent,
     VideoPacket, PROTOCOL_VERSION,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,29 +29,22 @@ const IDLE_REFRESH: Duration = Duration::from_secs(1);
 /// Long-lived state shared by all sessions.
 pub struct Host {
     pub identity: Identity,
-    pub paired: PairedDevices,
+    pub paired: Arc<PairedDevices>,
     pub tls: Arc<rustls::ServerConfig>,
     pub approver: Arc<dyn Approver>,
 }
 
+/// Runs the host in the foreground until the process is stopped.
 pub fn run(args: &Args, host: Host) -> Result<()> {
-    let listener = TcpListener::bind((args.bind, args.port))
-        .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
-    if !args.no_discovery && !args.bind.is_loopback() {
-        discovery::spawn(
-            host.identity.name.clone(),
-            args.port,
-            host.identity.fingerprint_hex(),
-        );
-    }
-    log::info!(
-        "\"{}\" waiting for a phone on {}:{} (certificate {})",
-        host.identity.name,
-        args.bind,
-        args.port,
-        &host.identity.fingerprint_hex()[..16]
-    );
+    Service::start(args.clone(), host, Arc::new(LogObserver))?.wait();
+    Ok(())
+}
+
+pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: &Control) {
     for conn in listener.incoming() {
+        if ctl.stopping() {
+            break;
+        }
         let stream = match conn {
             Ok(s) => s,
             Err(e) => {
@@ -63,13 +57,33 @@ pub fn run(args: &Args, host: Host) -> Result<()> {
             .map(|a| a.to_string())
             .unwrap_or_default();
         log::info!("connection from {peer}");
-        match serve(stream, args, &host) {
-            Ok(()) => log::info!("phone {peer} disconnected"),
-            Err(e) => log::error!("session with {peer} ended: {e:#}"),
+        if let Ok(s) = stream.try_clone() {
+            *ctl.active.lock().unwrap() = Some(s);
+        }
+        let mut device = None;
+        let result = serve(stream, args, host, ctl, &mut device);
+        *ctl.active.lock().unwrap() = None;
+        let error = match result {
+            Ok(()) => {
+                log::info!("phone {peer} disconnected");
+                None
+            }
+            Err(e) if ctl.stopping() => {
+                log::debug!("session ended by stop: {e:#}");
+                None
+            }
+            Err(e) => {
+                log::error!("session with {peer} ended: {e:#}");
+                Some(format!("{e:#}"))
+            }
+        };
+        ctl.emit(Event::Disconnected { device, error });
+        if ctl.stopping() {
+            break;
         }
         log::info!("waiting for the next connection");
     }
-    Ok(())
+    log::info!("host stopped");
 }
 
 /// Events from the reader thread to the streaming loop.
@@ -78,7 +92,13 @@ enum Incoming {
     KeyframeRequest,
 }
 
-fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
+fn serve(
+    stream: TcpStream,
+    args: &Args,
+    host: &Host,
+    ctl: &Control,
+    device_out: &mut Option<String>,
+) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let sock = stream.try_clone()?;
@@ -94,7 +114,8 @@ fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
     };
     check_hello(&hello)?;
     sock.set_read_timeout(Some(PAIRING_TIMEOUT))?;
-    let device = authorize(&hello, &mut reader, &mut writer, host)?;
+    let device = authorize(&hello, &mut reader, &mut writer, host, ctl)?;
+    *device_out = Some(device.clone());
     log::info!(
         "device: {device} ({}x{} @ {} dpi)",
         hello.screen_width,
@@ -135,6 +156,12 @@ fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
         }),
     )?;
     writer.flush()?;
+    ctl.emit(Event::Connected {
+        device: device.clone(),
+        width,
+        height,
+        extend: virtual_monitor.is_some(),
+    });
 
     let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
     let (tx, rx) = mpsc::channel();
@@ -155,6 +182,7 @@ fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
         &rx,
         &closed,
         args.fps,
+        ctl,
     );
     if let Ok(mut w) = writer.into_inner() {
         w.close();
@@ -177,6 +205,7 @@ fn authorize<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     host: &Host,
+    ctl: &Control,
 ) -> Result<String> {
     if let Some(name) = hello.token.as_deref().and_then(|t| host.paired.check(t)) {
         if !hello.pair {
@@ -187,6 +216,9 @@ fn authorize<R: Read, W: Write>(
         "\"{}\" is not paired yet; starting pairing",
         hello.device_name
     );
+    ctl.emit(Event::Pairing {
+        device: hello.device_name.clone(),
+    });
 
     let mut host_nonce = [0u8; 32];
     getrandom::fill(&mut host_nonce).map_err(|e| anyhow::anyhow!("random: {e}"))?;
@@ -316,6 +348,7 @@ fn stream_loop<W: Write>(
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     fps: u32,
+    ctl: &Control,
 ) -> Result<()> {
     let (w, h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
@@ -327,7 +360,7 @@ fn stream_loop<W: Write>(
     let mut sent_bytes: u64 = 0;
     let mut last_stats = Instant::now();
 
-    while !closed.load(Ordering::SeqCst) {
+    while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
 
         for ev in rx.try_iter() {
@@ -379,11 +412,12 @@ fn stream_loop<W: Write>(
 
         if last_stats.elapsed() >= Duration::from_secs(5) {
             let secs = last_stats.elapsed().as_secs_f64();
-            log::info!(
-                "{:.1} fps, {:.0} kbit/s",
+            let (fps, kbps) = (
                 sent_frames as f64 / secs,
-                sent_bytes as f64 * 8.0 / 1000.0 / secs
+                sent_bytes as f64 * 8.0 / 1000.0 / secs,
             );
+            log::info!("{fps:.1} fps, {kbps:.0} kbit/s");
+            ctl.emit(Event::Stats { fps, kbps });
             sent_frames = 0;
             sent_bytes = 0;
             last_stats = Instant::now();

@@ -1,0 +1,232 @@
+//! Running the host in the background with start/stop and status events,
+//! for the desktop app (the command-line tool uses it too).
+
+use crate::server::{self, Host};
+use crate::{discovery, Args};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// What the host is doing, for a status display.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Event {
+    /// Waiting for phones.
+    Listening {
+        name: String,
+        port: u16,
+        fingerprint: String,
+    },
+    /// A phone that isn't paired yet is asking to pair.
+    Pairing { device: String },
+    /// A phone is connected and the picture is streaming.
+    Connected {
+        device: String,
+        width: u32,
+        height: u32,
+        extend: bool,
+    },
+    /// Streaming statistics, every few seconds.
+    Stats { fps: f64, kbps: f64 },
+    /// The phone went away; `error` says why if it wasn't a clean disconnect.
+    Disconnected {
+        device: Option<String>,
+        error: Option<String>,
+    },
+    /// The host stopped listening.
+    Stopped,
+}
+
+pub trait Observer: Send + Sync {
+    fn event(&self, event: Event);
+}
+
+/// Logs events; used by the command-line tool.
+pub struct LogObserver;
+
+impl Observer for LogObserver {
+    fn event(&self, _event: Event) {}
+}
+
+/// Shared between the service handle and the server threads.
+pub(crate) struct Control {
+    pub stop: AtomicBool,
+    /// The connection being served, so `stop` can cut it off.
+    pub active: Mutex<Option<TcpStream>>,
+    pub observer: Arc<dyn Observer>,
+}
+
+impl Control {
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn emit(&self, event: Event) {
+        self.observer.event(event);
+    }
+}
+
+/// A running host. Dropping it stops the host.
+pub struct Service {
+    control: Arc<Control>,
+    wake_addr: SocketAddr,
+    thread: Option<JoinHandle<()>>,
+    discovery: Option<JoinHandle<()>>,
+}
+
+impl Service {
+    /// Starts listening in the background. Fails right away if the port
+    /// can't be opened.
+    pub fn start(args: Args, host: Host, observer: Arc<dyn Observer>) -> Result<Self> {
+        let listener = TcpListener::bind((args.bind, args.port))
+            .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
+        let port = listener.local_addr()?.port();
+        let control = Arc::new(Control {
+            stop: AtomicBool::new(false),
+            active: Mutex::new(None),
+            observer,
+        });
+        let discovery = if !args.no_discovery && !args.bind.is_loopback() {
+            discovery::spawn(
+                host.identity.name.clone(),
+                port,
+                host.identity.fingerprint_hex(),
+                control.clone(),
+            )
+        } else {
+            None
+        };
+        log::info!(
+            "\"{}\" waiting for a phone on {}:{port} (certificate {})",
+            host.identity.name,
+            args.bind,
+            &host.identity.fingerprint_hex()[..16]
+        );
+        control.emit(Event::Listening {
+            name: host.identity.name.clone(),
+            port,
+            fingerprint: host.identity.fingerprint_hex(),
+        });
+        let wake_ip = if args.bind.is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            args.bind
+        };
+        let thread = {
+            let control = control.clone();
+            std::thread::Builder::new()
+                .name("server".into())
+                .spawn(move || {
+                    server::accept_loop(listener, &args, &host, &control);
+                    control.emit(Event::Stopped);
+                })?
+        };
+        Ok(Self {
+            control,
+            wake_addr: SocketAddr::new(wake_ip, port),
+            thread: Some(thread),
+            discovery,
+        })
+    }
+
+    /// Ends the current session (if any) and stops listening.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    /// Blocks until the service stops (for the command-line tool).
+    pub fn wait(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        self.control.stop.store(true, Ordering::SeqCst);
+        if let Some(s) = self.control.active.lock().unwrap().as_ref() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        // Wake the blocking accept().
+        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_secs(1));
+        let _ = thread.join();
+        if let Some(d) = self.discovery.take() {
+            let _ = d.join();
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approve::Approver;
+    use crate::identity::{Identity, PairedDevices};
+    use clap::Parser;
+    use std::sync::mpsc;
+
+    struct Collect(Mutex<mpsc::Sender<Event>>);
+    impl Observer for Collect {
+        fn event(&self, e: Event) {
+            let _ = self.0.lock().unwrap().send(e);
+        }
+    }
+    struct Never;
+    impl Approver for Never {
+        fn approve(&self, _: &str, _: &str, _: Duration, _: &AtomicBool) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn starts_and_stops_cleanly_even_with_a_client_connected() {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "androscreen-svc-{}",
+            androscreen_protocol::pairing::to_hex(&raw)
+        ));
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let host = Host {
+            tls: crate::tls::server_config(&identity).unwrap(),
+            identity,
+            paired: Arc::new(PairedDevices::load(&dir).unwrap()),
+            approver: Arc::new(Never),
+        };
+        let args = Args::parse_from([
+            "androscreen",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--source",
+            "test-pattern",
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let svc = Service::start(args, host, Arc::new(Collect(Mutex::new(tx)))).unwrap();
+        let port = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Listening { port, .. } => port,
+            other => panic!("unexpected {other:?}"),
+        };
+        // A client that connects and then says nothing (stuck in the TLS handshake).
+        let _idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        svc.stop();
+        assert!(t.elapsed() < Duration::from_secs(5), "stop took too long");
+        let rest: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(rest.last(), Some(&Event::Stopped));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
