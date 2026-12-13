@@ -904,6 +904,13 @@ pub fn write_raw<W: Write>(w: &mut W, ty: u8, payload: &[u8]) -> io::Result<()> 
 
 /// Read one framed message. Returns `Ok(None)` on a clean end of stream.
 pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
+    read_message_max(r, MAX_PAYLOAD)
+}
+
+/// Like [`read_message`], refusing payloads over `max` bytes before reading
+/// them. Used before the other side has proved who it is, so a stranger
+/// can't make the PC set aside 16 MB per connection.
+pub fn read_message_max<R: Read>(r: &mut R, max: usize) -> io::Result<Option<Message>> {
     let mut header = [0u8; 5];
     match r.read_exact(&mut header[..1]) {
         Ok(()) => {}
@@ -912,7 +919,7 @@ pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
     }
     r.read_exact(&mut header[1..])?;
     let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max.min(MAX_PAYLOAD) {
         return Err(invalid("payload too large"));
     }
     let mut payload = vec![0u8; len];
@@ -1039,6 +1046,10 @@ mod tests {
         roundtrip(Message::PairCommitPassword([4; 32]));
         roundtrip(Message::PairConfirmPassword([5; 32]));
         roundtrip(Message::AuthChallenge([6; 32]));
+        let mut big = Vec::new();
+        write_message(&mut big, &Message::Text("x".repeat(100))).unwrap();
+        assert!(read_message_max(&mut io::Cursor::new(&big), 50).is_err());
+        assert!(read_message_max(&mut io::Cursor::new(&big), 200).is_ok());
         roundtrip(Message::AuthProof(vec![0x30, 1, 2]));
         roundtrip(Message::PairResult(PairResult {
             accepted: true,

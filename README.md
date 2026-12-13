@@ -122,6 +122,11 @@ saves the public half at pairing and asks for a signature on every
 connection, so a token copied off the tablet is useless on its own. Tablets
 paired by an older app version have no device key; pair them again to add one.
 
+Phones log in and pair on their own connections, so someone who connects
+and stalls can't keep a paired tablet out; only one new pairing runs at a time.
+Pairing the same tablet again replaces its old pairing, and pairings unused
+for 180 days are forgotten.
+
 Optionally, set a pairing password (desktop app: Connection page; command
 line: `--pair-password` or `ANDROSCREEN_PAIR_PASSWORD`). A new phone must then
 type it as well; the phone proves it knows the password without sending it,

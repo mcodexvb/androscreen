@@ -129,6 +129,28 @@ pub struct PairedDevice {
     /// Phones paired with older app versions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
+    /// Last time the phone connected, seconds since the Unix epoch (0: never
+    /// recorded).
+    #[serde(default)]
+    pub last_used: u64,
+}
+
+/// A pairing nobody has used for this long is forgotten; the phone pairs
+/// again. Limits how long a lost or stolen tablet stays welcome.
+pub const UNUSED_LIFETIME_SECS: u64 = 180 * 24 * 60 * 60;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl PairedDevice {
+    fn expired(&self, now: u64) -> bool {
+        let last = self.paired_at.max(self.last_used);
+        last != 0 && now > last && now - last > UNUSED_LIFETIME_SECS
+    }
 }
 
 /// DER prefix of an X.509 SubjectPublicKeyInfo for an uncompressed ECDSA
@@ -171,10 +193,23 @@ impl PairedDevices {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self {
+        let this = Self {
             path,
             devices: Mutex::new(devices),
-        })
+        };
+        let now = now_secs();
+        let mut devices = this.devices.lock().unwrap();
+        let before = devices.len();
+        devices.retain(|d| !d.expired(now));
+        if devices.len() != before {
+            log::info!(
+                "forgot {} phone(s) unused for 180 days",
+                before - devices.len()
+            );
+            let _ = this.save(&devices);
+        }
+        drop(devices);
+        Ok(this)
     }
 
     pub fn list(&self) -> Vec<PairedDevice> {
@@ -194,7 +229,24 @@ impl PairedDevices {
             .unwrap()
             .iter()
             .find(|d| androscreen_protocol::pairing::same(d.token_hash.as_bytes(), hash.as_bytes()))
+            .filter(|d| !d.expired(now_secs()))
             .cloned()
+    }
+
+    /// Records that the phone holding this token just connected (saved at
+    /// most once an hour, so reconnects don't keep rewriting the file).
+    pub fn mark_used(&self, token_hex: &str) {
+        let hash = to_hex(&sha256(token_hex.as_bytes()));
+        let now = now_secs();
+        let mut devices = self.devices.lock().unwrap();
+        if let Some(d) = devices.iter_mut().find(|d| d.token_hash == hash) {
+            if now.saturating_sub(d.last_used) >= 3600 {
+                d.last_used = now;
+                if let Err(e) = self.save(&devices) {
+                    log::warn!("could not update paired.json: {e:#}");
+                }
+            }
+        }
     }
 
     /// Creates a new token for `name`, stores its hash (and the phone's
@@ -208,11 +260,21 @@ impl PairedDevices {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut devices = self.devices.lock().unwrap();
+        if let Some(key) = device_key {
+            // The same tablet pairing again replaces its old pairing (same
+            // key), and one made by an older app version without a key
+            // (same name), so stale tokens don't stay valid.
+            devices.retain(|d| match &d.device_key {
+                Some(k) => k != key,
+                None => d.name != name,
+            });
+        }
         devices.push(PairedDevice {
             name: name.to_string(),
             token_hash: to_hex(&sha256(token.as_bytes())),
             paired_at: now,
             device_key: device_key.map(str::to_string),
+            last_used: now,
         });
         self.save(&devices)?;
         Ok(token)
@@ -267,6 +329,38 @@ mod tests {
         assert!(verify_device_signature(&spki, b"hello", sig.as_ref()));
         assert!(!verify_device_signature(&spki, b"hellO", sig.as_ref()));
         assert!(!verify_device_signature("00", b"hello", sig.as_ref()));
+    }
+
+    #[test]
+    fn re_pairing_replaces_and_old_pairings_expire() {
+        let dir = tmp();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = PairedDevices::load(&dir).unwrap();
+        let legacy = p.add("Tab", None).unwrap();
+        let first = p.add("Tab", Some("k1")).unwrap();
+        assert!(
+            p.find(&legacy).is_none(),
+            "keyless pairing of the same name is replaced"
+        );
+        let second = p.add("Tab", Some("k1")).unwrap();
+        assert!(p.find(&first).is_none(), "same key: old token revoked");
+        assert!(p.find(&second).is_some());
+        let other = p.add("Pixel", Some("k2")).unwrap();
+        assert_eq!(p.list().len(), 2);
+
+        // Pretend the Pixel was last used 181 days ago.
+        {
+            let mut d = p.devices.lock().unwrap();
+            let old = now_secs() - UNUSED_LIFETIME_SECS - 86_400;
+            let pixel = d.iter_mut().find(|d| d.name == "Pixel").unwrap();
+            pixel.paired_at = old;
+            pixel.last_used = old;
+            p.save(&d).unwrap();
+        }
+        assert!(p.find(&other).is_none());
+        let reloaded = PairedDevices::load(&dir).unwrap();
+        assert_eq!(reloaded.list().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
