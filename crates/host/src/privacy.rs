@@ -230,14 +230,18 @@ mod imp {
             )
             .map_err(|e| format!("creating the privacy window: {e}"))?;
             windows.push(h);
-            // Without this the window would black out the tablet's picture too.
-            if SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).is_err() {
-                return Err(
-                    "Privacy mode needs Windows 10 version 2004 or newer on the PC.".into(),
-                );
-            }
+            // A layered window is only drawn (and only accepts a display
+            // affinity) once its attributes are set, so set them first.
             let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            // Without this the window would black out the tablet's picture too.
+            if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) {
+                log::warn!("privacy mode: SetWindowDisplayAffinity failed: {e}");
+                return Err(format!(
+                    "Windows refused to hide the black screen from the capture ({e}). \
+                     It needs Windows 10 version 2004 or newer."
+                ));
+            }
             SetTimer(Some(h), 1, 500, None);
         }
         if windows.is_empty() {

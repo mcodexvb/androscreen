@@ -237,7 +237,16 @@ object Session {
         }
 
         override fun onNotice(text: String) {
-            main.post { if (current()) toast(text) }
+            main.post {
+                if (current()) {
+                    // The PC refused privacy mode: show the button as off again.
+                    if (privacyOn && (text.startsWith("Privacy mode didn't start") || text.contains("privacy mode is off"))) {
+                        privacyOn = false
+                        ui?.onStateChanged()
+                    }
+                    toast(text)
+                }
+            }
         }
 
         override fun onDisplays(names: List<String>, current: Int) {
