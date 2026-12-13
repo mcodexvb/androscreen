@@ -462,13 +462,42 @@ mod camera {
 
     pub const DLL: &str = "androscreen_vcam.dll";
 
-    fn installed() -> PathBuf {
+    fn dir() -> PathBuf {
         let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
-        PathBuf::from(pf).join("AndroScreen").join(DLL)
+        PathBuf::from(pf).join("AndroScreen")
+    }
+
+    /// One file per version: an app that has the camera open keeps its DLL
+    /// locked, so an update never overwrites the file in use.
+    fn installed() -> PathBuf {
+        dir().join(format!(
+            "androscreen_vcam-{}.dll",
+            env!("CARGO_PKG_VERSION")
+        ))
+    }
+
+    fn all_installed() -> Vec<PathBuf> {
+        std::fs::read_dir(dir())
+            .map(|d| {
+                d.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        n.starts_with("androscreen_vcam") && n.ends_with(".dll")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn is_set_up() -> bool {
-        installed().exists()
+        !all_installed().is_empty()
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        match (std::fs::read(a), std::fs::read(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
     }
 
     pub fn setup(src: &Path) -> Result<String, String> {
@@ -477,19 +506,34 @@ mod camera {
                 "The camera part is missing from this install. Reinstall AndroScreen.".into(),
             );
         }
+        let dst_path = installed();
         let src = src.display().to_string();
-        let dst = installed();
-        let dir = dst.parent().unwrap().display().to_string();
-        let dst = dst.display().to_string();
+        let dir = dir().display().to_string();
+        let dst = dst_path.display().to_string();
+        let name = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(DLL)
+            .to_string();
         super::elevated::safe_path(&src)?;
         super::elevated::safe_path(&dst)?;
         // Program Files, not the per-user install folder: Windows' camera
-        // service loads this DLL, so ordinary programs must not be able to replace it.
+        // service and other apps load this DLL, so ordinary programs must not
+        // be able to replace it.
+        let copy = if same_file(Path::new(&src), &dst_path) {
+            String::new()
+        } else {
+            format!("copy /y \"{src}\" \"{dst}\" >nul || exit /b 3\r\n")
+        };
+        // Older versions are unregistered by registering this one (same
+        // CLSIDs); delete their files unless an app still has them open.
         let script = format!(
             "@echo off\r\n\
              if not exist \"{dir}\" mkdir \"{dir}\" || exit /b 2\r\n\
-             copy /y \"{src}\" \"{dst}\" >nul || exit /b 3\r\n\
-             regsvr32 /s \"{dst}\" || exit /b 4\r\n"
+             {copy}\
+             regsvr32 /s \"{dst}\" || exit /b 4\r\n\
+             for %%f in (\"{dir}\\androscreen_vcam*.dll\") do if /i not \"%%~nxf\"==\"{name}\" del /f /q \"%%f\" >nul 2>&1\r\n\
+             exit /b 0\r\n"
         );
         match super::elevated::run("camera", &script)? {
             Some(0) => {
@@ -497,23 +541,25 @@ mod camera {
                 Ok("Done. Turn on \"Camera to PC\" on the tablet.".into())
             }
             Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
-            Some(3) => Err("Could not update the camera while an app is using it. Close apps that use the camera and try again.".into()),
+            Some(3) => Err("Could not copy the camera into Program Files.".into()),
+            Some(4) => Err("Windows refused to register the camera.".into()),
             other => Err(format!("Could not set up the camera (code {other:?}).")),
         }
     }
 
     pub fn remove() -> Result<String, String> {
-        let dst = installed().display().to_string();
-        super::elevated::safe_path(&dst)?;
+        let dir = dir().display().to_string();
+        super::elevated::safe_path(&dir)?;
         let script = format!(
             "@echo off\r\n\
-             regsvr32 /u /s \"{dst}\"\r\n\
-             del /f /q \"{dst}\" || exit /b 3\r\n"
+             for %%f in (\"{dir}\\androscreen_vcam*.dll\") do regsvr32 /u /s \"%%f\"\r\n\
+             for %%f in (\"{dir}\\androscreen_vcam*.dll\") do del /f /q \"%%f\" >nul 2>&1\r\n\
+             exit /b 0\r\n"
         );
         match super::elevated::run("camera", &script)? {
+            Some(0) if is_set_up() => Ok("The camera was removed. Its file goes away once apps using it are closed and you click Remove again.".into()),
             Some(0) => Ok("The AndroScreen camera was removed.".into()),
             Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
-            Some(3) => Err("Close apps that use the camera, then try again.".into()),
             other => Err(format!("Could not remove the camera (code {other:?}).")),
         }
     }
