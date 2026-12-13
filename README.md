@@ -119,8 +119,8 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
 
 ## The tablet app
 
-- **Toolbar**: tap the small handle at the top (or press Back) for Trackpad / Touch /
-  Trackpad, Keyboard, Minimize, Settings and Disconnect.
+- **Toolbar**: tap the small handle at the top (or press Back) for Trackpad / Touch,
+  Keyboard, Minimize, Settings and Disconnect.
 - **Trackpad** (default): the screen works like a laptop touchpad, the pointer doesn't jump to your finger. Slide to move, tap to click, tap then drag to drag, two fingers to scroll, two-finger tap to right-click. **Touch** acts like a touchscreen. The pen is always a pen.
 - **Keyboard** types on the PC, including Backspace, Enter, Tab and arrows. A
   keyboard attached to the tablet works too.
