@@ -175,10 +175,14 @@ fn send_command(cmd: &str) -> Result<()> {
         .read(true)
         .write(true)
         .open(PIPE)
-        .context(
-            "the Virtual Display Driver isn't running. In Device Manager > Display adapters, \
-             disable and re-enable \"Virtual Display Driver\" (or restart the PC)",
-        )?;
+        .map_err(|e| {
+            log::debug!("opening {PIPE}: {e}");
+            anyhow::anyhow!(
+                "The display driver has stopped. Restart it in Device Manager > Display \
+                 adapters > Virtual Display Driver (Disable device, then Enable device), or \
+                 restart the PC."
+            )
+        })?;
     let bytes: Vec<u8> = cmd.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     pipe.write_all(&bytes)
         .with_context(|| format!("sending {cmd} to the Virtual Display Driver"))?;
