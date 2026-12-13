@@ -3,6 +3,7 @@
 use crate::capture;
 use crate::convert::{bgra_to_i420, fit_size};
 use crate::encoder::H264Encoder;
+use crate::extend::VirtualMonitor;
 use crate::input;
 use crate::Args;
 use androscreen_protocol::h264::split_parameter_sets;
@@ -26,6 +27,9 @@ pub fn run(args: &Args) -> Result<()> {
     let listener = TcpListener::bind((args.bind, args.port))
         .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
     log::info!("waiting for the phone on {}:{}", args.bind, args.port);
+    if args.extend && !args.keep_display {
+        crate::extend::tidy();
+    }
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
@@ -73,7 +77,22 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     );
     stream.set_read_timeout(None)?;
 
-    let mut source = capture::open(args)?;
+    // In extend mode the virtual monitor lives as long as this session.
+    let virtual_monitor = if args.extend && args.source == crate::SourceKind::Screen {
+        let (w, h) = (hello.screen_width & !1, hello.screen_height & !1);
+        log::info!("extend mode: creating a {w}x{h} monitor for the phone");
+        match VirtualMonitor::create(w, h, args.keep_display) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                // Better a mirrored screen than none at all.
+                log::error!("second screen unavailable, mirroring instead: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut source = capture::open(args, virtual_monitor.as_ref().map(|v| v.device_name()))?;
     let (width, height) = fit_size(
         source.size(),
         (hello.screen_width, hello.screen_height),
@@ -102,7 +121,8 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
-    let touches = input::spawn(source.desktop_rect(), !args.no_input);
+    let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
+    let touches = input::spawn(touch_area.clone(), !args.no_input);
     let reader_thread = {
         let closed = closed.clone();
         std::thread::spawn(move || {
@@ -118,9 +138,13 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
         &rx,
         &closed,
         args.fps,
+        &touch_area,
     );
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = reader_thread.join();
+    // Stop capturing before the virtual monitor goes away.
+    drop(source);
+    drop(virtual_monitor);
     result
 }
 
@@ -177,6 +201,7 @@ fn stream_loop(
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     fps: u32,
+    touch_area: &input::SharedRect,
 ) -> Result<()> {
     let (w, h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
@@ -191,11 +216,20 @@ fn stream_loop(
     while !closed.load(Ordering::SeqCst) {
         let tick = Instant::now();
 
+        let mut answered = false;
         for ev in rx.try_iter() {
             match ev {
-                Incoming::Ping(t) => write_message(writer, &Message::Pong(t))?,
+                Incoming::Ping(t) => {
+                    write_message(writer, &Message::Pong(t))?;
+                    answered = true;
+                }
                 Incoming::KeyframeRequest => encoder.force_keyframe(),
             }
+        }
+        // Send pongs right away. Without this they waited in the buffer for the
+        // next video frame, which on a still screen is up to a second later.
+        if answered {
+            writer.flush()?;
         }
 
         let fresh = match source.next_frame(interval)? {
@@ -206,6 +240,15 @@ fn stream_loop(
             }
             None => false,
         };
+        // The monitor may have moved or changed resolution.
+        {
+            let rect = source.desktop_rect();
+            let mut area = touch_area.lock().unwrap();
+            if *area != rect {
+                log::info!("touch area is now {rect:?}");
+                *area = rect;
+            }
+        }
 
         if have_picture && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
             let au = encoder.encode(&i420)?;

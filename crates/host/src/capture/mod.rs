@@ -6,6 +6,8 @@ use crate::{Args, SourceKind};
 use anyhow::Result;
 use std::time::Duration;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cursor;
 #[cfg(windows)]
 mod dxgi;
 mod test_pattern;
@@ -25,22 +27,28 @@ pub trait FrameSource {
     }
 }
 
-pub fn open(args: &Args) -> Result<Box<dyn FrameSource>> {
+/// Opens the source picked on the command line. `device` overrides the
+/// monitor (used for the virtual monitor in extend mode).
+pub fn open(args: &Args, device: Option<&str>) -> Result<Box<dyn FrameSource>> {
     match args.source {
         SourceKind::TestPattern => Ok(Box::new(test_pattern::TestPattern::new(
             1920, 1080, args.fps,
         ))),
-        SourceKind::Screen => open_screen(args.display),
+        SourceKind::Screen => open_screen(args.display, device),
     }
 }
 
 #[cfg(windows)]
-fn open_screen(display: usize) -> Result<Box<dyn FrameSource>> {
-    Ok(Box::new(dxgi::DesktopDuplication::new(display)?))
+fn open_screen(display: usize, device: Option<&str>) -> Result<Box<dyn FrameSource>> {
+    let target = match device {
+        Some(d) => dxgi::Target::Device(d.to_string()),
+        None => dxgi::Target::Index(display),
+    };
+    Ok(Box::new(dxgi::DesktopDuplication::new(target)?))
 }
 
 #[cfg(not(windows))]
-fn open_screen(_display: usize) -> Result<Box<dyn FrameSource>> {
+fn open_screen(_display: usize, _device: Option<&str>) -> Result<Box<dyn FrameSource>> {
     anyhow::bail!("screen capture is only implemented on Windows so far; use --source test-pattern")
 }
 

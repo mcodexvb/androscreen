@@ -9,8 +9,8 @@ PC by touching the phone. Windows first, Linux later.
 | Milestone | What works | State |
 |---|---|---|
 | 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | done |
-| 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | **this release** |
-| 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | planned |
+| 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | done |
+| 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | **this release** |
 | 4. Wi-Fi polish | Discovery, pairing PIN, encryption | planned |
 | 5. Several phones | Third screen and beyond | planned |
 | 6. Linux host | PipeWire capture, uinput touch | planned |
@@ -36,6 +36,24 @@ android/          phone app: connects, decodes with MediaCodec, sends touch even
    This sets up `adb reverse tcp:27183 tcp:27183` and waits for the phone.
    Use `androscreen --list-displays` and `--display N` to pick a monitor.
 4. Open **AndroScreen** on the phone, keep `127.0.0.1`, tap **Connect**.
+
+### As a second monitor (extend mode)
+
+1. Install the free, open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+   once (it is signed; Windows 10/11):
+   ```
+   winget install --id=VirtualDrivers.Virtual-Display-Driver -e
+   ```
+2. Run `androscreen --adb --extend` and connect from the phone.
+
+AndroScreen adds a monitor with the phone's exact resolution, streams it, and
+removes it again when the phone disconnects (`--keep-display` keeps it). Arrange
+it next to your main screen in **Settings → System → Display** like any monitor;
+Windows remembers the position.
+
+Adding a resolution the driver doesn't list yet (such as a tablet's 2000x1200)
+writes to `C:\VirtualDisplayDriver\vdd_settings.xml`, which needs administrator
+rights the first time. Without them the closest listed size is used.
 
 ### Over Wi-Fi
 
@@ -84,7 +102,6 @@ cd android
 
 ## Known limitations
 
-- The mouse cursor is not drawn into the video.
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
   encoding (NVENC / Quick Sync / AMF via Media Foundation) is planned.
 - Touch and pen injection are Windows-only; on Linux they are logged.

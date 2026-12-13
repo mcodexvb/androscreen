@@ -3,13 +3,14 @@
 //! Works for physical monitors and for virtual monitors created by an Indirect
 //! Display driver (which is how extend mode will work in milestone 3).
 //!
-//! Known gaps for milestone 1: the mouse cursor is not drawn into the frame,
-//! and rotated (portrait) monitors are sent unrotated.
+//! The mouse pointer is drawn into the picture (see `cursor`). Known gap:
+//! rotated (portrait) monitors are sent unrotated.
 
+use super::cursor::{self, Shape, ShapeKind};
 use super::FrameSource;
 use crate::convert::BgraFrame;
 use crate::input::Rect;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -22,7 +23,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -97,8 +100,17 @@ fn set_dpi_awareness() {
     }
 }
 
+/// Which monitor to capture.
+#[derive(Clone)]
+pub enum Target {
+    /// Position in `--list-displays` order.
+    Index(usize),
+    /// GDI device name such as `\\.\DISPLAY3` (used for the virtual monitor).
+    Device(String),
+}
+
 pub struct DesktopDuplication {
-    display: usize,
+    target: Target,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
@@ -106,19 +118,33 @@ pub struct DesktopDuplication {
     width: u32,
     height: u32,
     rect: Rect,
+    /// The desktop picture without the pointer.
     buf: Vec<u8>,
+    /// `buf` with the pointer drawn on top; what gets sent.
+    out: Vec<u8>,
     has_frame: bool,
+    pointer_shape: Option<Shape>,
+    /// Top-left of the pointer image on this monitor, if it is on this monitor.
+    pointer_at: Option<(i32, i32)>,
 }
 
 impl DesktopDuplication {
-    pub fn new(display: usize) -> Result<Self> {
+    pub fn new(target: Target) -> Result<Self> {
         set_dpi_awareness();
         let outputs = enumerate_outputs()?;
-        let info = outputs
-            .into_iter()
-            .nth(display)
-            .ok_or_else(|| anyhow!("no monitor with index {display}; run with --list-displays"))?;
-        log::info!("capturing display {display}: {}", describe(&info.desc));
+        let info = match &target {
+            Target::Index(i) => outputs
+                .into_iter()
+                .nth(*i)
+                .ok_or_else(|| anyhow!("no monitor with index {i}; run with --list-displays"))?,
+            Target::Device(name) => outputs
+                .into_iter()
+                .find(|o| {
+                    String::from_utf16_lossy(&o.desc.DeviceName).trim_end_matches('\0') == name
+                })
+                .ok_or_else(|| anyhow!("monitor {name} not found"))?,
+        };
+        log::info!("capturing {}", describe(&info.desc));
 
         let (device, context) = unsafe {
             let mut device = None;
@@ -141,7 +167,7 @@ impl DesktopDuplication {
         let r = info.desc.DesktopCoordinates;
         let (width, height) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
         Ok(Self {
-            display,
+            target,
             device,
             context,
             dup,
@@ -155,20 +181,47 @@ impl DesktopDuplication {
                 height: height as i32,
             },
             buf: vec![0; (width * height * 4) as usize],
+            out: vec![0; (width * height * 4) as usize],
             has_frame: false,
+            pointer_shape: None,
+            pointer_at: None,
         })
     }
 
     /// Desktop Duplication is lost on mode changes, UAC prompts, lock screen,
-    /// etc. Re-open the same output when that happens.
+    /// etc. Re-open the same output when that happens. A new resolution is
+    /// fine: frames are scaled to the stream size, and the touch area follows
+    /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
         log::warn!("desktop duplication lost (mode change, lock screen or UAC); reopening");
-        let fresh = Self::new(self.display)?;
-        if (fresh.width, fresh.height) != (self.width, self.height) {
-            bail!("monitor resolution changed; reconnect the phone to restart the stream");
+        // Right after a mode change the output can refuse duplication for a moment.
+        let mut last_err = None;
+        for _ in 0..40 {
+            match Self::new(self.target.clone()) {
+                Ok(fresh) => {
+                    if (fresh.width, fresh.height) != (self.width, self.height) {
+                        log::info!(
+                            "monitor is now {}x{} (was {}x{}); scaling it to the stream size. \
+                             Reconnect the phone for a pixel-exact picture",
+                            fresh.width,
+                            fresh.height,
+                            self.width,
+                            self.height
+                        );
+                    }
+                    let (shape, at) = (self.pointer_shape.take(), self.pointer_at);
+                    *self = fresh;
+                    self.pointer_shape = shape;
+                    self.pointer_at = at;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
         }
-        *self = fresh;
-        Ok(())
+        Err(last_err.unwrap()).context("the monitor did not come back after a display change")
     }
 
     fn copy_out(&mut self, tex: &ID3D11Texture2D) -> Result<()> {
@@ -202,6 +255,66 @@ impl DesktopDuplication {
             self.context.Unmap(staging, 0);
         }
         Ok(())
+    }
+}
+
+impl DesktopDuplication {
+    /// Picks up a new pointer position and shape from this frame. Returns
+    /// true if anything about the pointer changed.
+    fn update_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+        let mut changed = false;
+        if info.LastMouseUpdateTime != 0 {
+            let p = info.PointerPosition;
+            let at = p.Visible.as_bool().then_some((p.Position.x, p.Position.y));
+            changed |= at != self.pointer_at;
+            self.pointer_at = at;
+        }
+        if info.PointerShapeBufferSize > 0 {
+            let mut data = vec![0u8; info.PointerShapeBufferSize as usize];
+            let mut needed = 0u32;
+            let mut shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            let got = unsafe {
+                self.dup.GetFramePointerShape(
+                    data.len() as u32,
+                    data.as_mut_ptr().cast(),
+                    &mut needed,
+                    &mut shape,
+                )
+            };
+            let kind = match shape.Type as i32 {
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 => {
+                    Some(ShapeKind::Monochrome)
+                }
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 => Some(ShapeKind::Color),
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 => {
+                    Some(ShapeKind::MaskedColor)
+                }
+                _ => None,
+            };
+            match (got, kind) {
+                (Ok(()), Some(kind)) => {
+                    self.pointer_shape = Some(Shape {
+                        kind,
+                        width: shape.Width,
+                        height: shape.Height,
+                        pitch: shape.Pitch,
+                        data,
+                    });
+                    changed = true;
+                }
+                (Err(e), _) => log::debug!("GetFramePointerShape: {e}"),
+                (Ok(()), None) => log::debug!("unknown pointer shape type {}", shape.Type),
+            }
+        }
+        changed
+    }
+
+    /// Builds `out` from the clean picture plus the pointer.
+    fn compose(&mut self) {
+        self.out.copy_from_slice(&self.buf);
+        if let (Some(shape), Some((x, y))) = (&self.pointer_shape, self.pointer_at) {
+            cursor::draw(shape, x, y, &mut self.out, self.width, self.height);
+        }
     }
 }
 
@@ -241,8 +354,9 @@ impl FrameSource for DesktopDuplication {
             Err(e) => return Err(anyhow::Error::new(e).context("AcquireNextFrame")),
         }
 
-        // LastPresentTime == 0 means only the mouse moved; the image is unchanged.
+        // LastPresentTime == 0 means the picture itself didn't change.
         let changed = info.LastPresentTime != 0 || !self.has_frame;
+        let pointer_changed = self.update_pointer(&info);
         let result = if changed {
             match resource {
                 Some(res) => res
@@ -258,12 +372,15 @@ impl FrameSource for DesktopDuplication {
             let _ = self.dup.ReleaseFrame();
         }
         result?;
-        if !changed {
+        if changed {
+            self.has_frame = true;
+        }
+        if !self.has_frame || !(changed || pointer_changed) {
             return Ok(None);
         }
-        self.has_frame = true;
+        self.compose();
         Ok(Some(BgraFrame {
-            data: &self.buf,
+            data: &self.out,
             width: self.width,
             height: self.height,
             stride: self.width as usize * 4,
