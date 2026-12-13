@@ -347,33 +347,44 @@ pub trait Injector {
     fn pen(&mut self, sample: &PenSample) -> Result<()>;
 }
 
-/// Used when injection is disabled or unsupported: just logs.
-struct LogInjector;
+/// Used when injection is disabled or unsupported. Frames are still logged
+/// by the input thread.
+struct NullInjector;
 
-impl Injector for LogInjector {
-    fn touch(&mut self, frame: &[TouchContact]) -> Result<()> {
-        // Keep-alive frames (nothing pressed or lifted) only at trace level.
-        if frame.iter().any(|c| c.flags.down || c.flags.up) {
-            log::debug!("touch frame {frame:?}");
-        } else {
-            log::trace!("touch frame {frame:?}");
-        }
+impl Injector for NullInjector {
+    fn touch(&mut self, _frame: &[TouchContact]) -> Result<()> {
         Ok(())
     }
-    fn pen(&mut self, sample: &PenSample) -> Result<()> {
-        log::debug!("pen {sample:?}");
+    fn pen(&mut self, _sample: &PenSample) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Presses and lifts at debug level, keep-alives and moves at trace level.
+fn log_touch(frame: &[TouchContact]) {
+    if frame.iter().any(|c| c.flags.down || c.flags.up) {
+        log::debug!("touch {frame:?}");
+    } else {
+        log::trace!("touch {frame:?}");
+    }
+}
+
+fn log_pen(s: &PenSample) {
+    if s.flags.down || s.flags.up || !s.flags.in_range {
+        log::debug!("pen {s:?}");
+    } else {
+        log::trace!("pen {s:?}");
     }
 }
 
 fn make_injector(rect: Option<Rect>, enabled: bool) -> Box<dyn Injector> {
     if !enabled {
         log::info!("input from the phone is disabled (--no-input)");
-        return Box::new(LogInjector);
+        return Box::new(NullInjector);
     }
     if rect.is_none() {
         log::info!("this source has no monitor to touch; touches are only logged");
-        return Box::new(LogInjector);
+        return Box::new(NullInjector);
     }
     #[cfg(windows)]
     {
@@ -384,7 +395,7 @@ fn make_injector(rect: Option<Rect>, enabled: bool) -> Box<dyn Injector> {
     }
     #[cfg(not(windows))]
     log::info!("touch injection is Windows-only so far; touches are only logged");
-    Box::new(LogInjector)
+    Box::new(NullInjector)
 }
 
 /// Starts the input thread for one session. Dropping the returned sender
@@ -413,11 +424,13 @@ pub fn spawn(rect: Option<Rect>, enabled: bool) -> Sender<TouchEvent> {
                                 if let Some(frame) =
                                     touch.handle(ev.action, ev.pointer_id, point, ev.pressure)
                                 {
+                                    log_touch(&frame);
                                     errors.check(injector.touch(&frame));
                                 }
                             }
                             Tool::Pen | Tool::Eraser => {
                                 for s in pen.handle(&ev, point) {
+                                    log_pen(&s);
                                     errors.check(injector.pen(&s));
                                 }
                             }
@@ -425,17 +438,21 @@ pub fn spawn(rect: Option<Rect>, enabled: bool) -> Sender<TouchEvent> {
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(frame) = touch.refresh() {
+                            log_touch(&frame);
                             errors.check(injector.touch(&frame));
                         }
                         if let Some(s) = pen.refresh() {
+                            log_pen(&s);
                             errors.check(injector.pen(&s));
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         if let Some(frame) = touch.cancel_all() {
+                            log_touch(&frame);
                             errors.check(injector.touch(&frame));
                         }
                         if let Some(s) = pen.cancel() {
+                            log_pen(&s);
                             errors.check(injector.pen(&s));
                         }
                         return;
