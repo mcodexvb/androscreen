@@ -44,7 +44,18 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      # Maven Central sometimes answers 429 (rate limit) while resolving the
+      # Gradle classpath; wait and try again before failing the job.
+      - name: Build and test
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew --no-daemon testDebugUnitTest assembleDebug 2>&1 | tee gradle.log && exit 0
+            grep -q "status code 429" gradle.log || exit 1
+            echo "Rate limited by Maven Central (attempt $attempt); retrying in $((attempt * 60)) s"
+            sleep $((attempt * 60))
+          done
+          exit 1
       - uses: actions/upload-artifact@v7
         with:
           name: androscreen-android
