@@ -100,10 +100,10 @@ fn serve(
     device_out: &mut Option<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let guard = tls::Guard::new(&stream, ctl.stop.clone(), Some(Duration::from_secs(10)))?;
     let sock = stream.try_clone()?;
-    let (conn, tls_sock) = tls::accept(host.tls.clone(), stream)?;
-    let (tls_reader, tls_writer) = tls::split(conn, tls_sock)?;
+    let (conn, tls_sock) = tls::accept(host.tls.clone(), stream, &guard)?;
+    let (tls_reader, tls_writer) = tls::split(conn, tls_sock, guard.clone())?;
     let mut reader = BufReader::new(tls_reader);
     let mut writer = BufWriter::new(tls_writer);
 
@@ -113,7 +113,7 @@ fn serve(
         None => return Ok(()),
     };
     check_hello(&hello)?;
-    sock.set_read_timeout(Some(PAIRING_TIMEOUT))?;
+    guard.set_timeout(Some(PAIRING_TIMEOUT));
     let device = authorize(&hello, &mut reader, &mut writer, host, ctl)?;
     *device_out = Some(device.clone());
     log::info!(
@@ -122,7 +122,7 @@ fn serve(
         hello.screen_height,
         hello.density_dpi
     );
-    sock.set_read_timeout(None)?;
+    guard.set_timeout(None);
 
     // In extend mode the virtual monitor lives as long as this session.
     let virtual_monitor = if args.extend && args.source == crate::SourceKind::Screen {

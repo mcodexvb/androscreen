@@ -54,7 +54,7 @@ impl Observer for LogObserver {
 
 /// Shared between the service handle and the server threads.
 pub(crate) struct Control {
-    pub stop: AtomicBool,
+    pub stop: Arc<AtomicBool>,
     /// The connection being served, so `stop` can cut it off.
     pub active: Mutex<Option<TcpStream>>,
     pub observer: Arc<dyn Observer>,
@@ -86,7 +86,7 @@ impl Service {
             .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
         let port = listener.local_addr()?.port();
         let control = Arc::new(Control {
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
             observer,
         });
