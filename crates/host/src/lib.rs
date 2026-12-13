@@ -1,6 +1,7 @@
 //! AndroScreen PC host as a library: the command-line tool and the desktop
 //! app both drive it through [`service::Service`].
 
+mod adapt;
 pub mod adb;
 pub mod approve;
 mod capture;

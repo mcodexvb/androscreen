@@ -157,6 +157,12 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
   Balanced (about 4 Mbit/s, default) and Best. A still screen sends almost
   nothing, video stops entirely while the app is minimized, and bursts of
   touch and mouse input are merged before sending.
+- **Slow networks**: the PC adapts on its own. It notices when the network
+  can't keep up (sending starts to wait) and lowers the bitrate within a
+  second, then the frame rate, down to about 0.3 Mbit/s and 8 fps; when the
+  network recovers it climbs back to your settings. The picture stays live
+  rather than lagging seconds behind. Only changed screens are encoded, with
+  an encoder tuned for text and UI.
 - **Mobile hotspot**: works with a phone's hotspot (tablet and PC both joined)
   and with this tablet's or the PC's own hotspot. The app uses the Wi-Fi that
   reaches the PC even when that Wi-Fi has no internet. If Windows blocks it on

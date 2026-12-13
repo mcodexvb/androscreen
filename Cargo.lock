@@ -75,12 +75,14 @@ dependencies = [
  "getrandom 0.3.4",
  "log",
  "openh264",
+ "openh264-sys2",
  "png 0.17.16",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "windows",
 ]
 

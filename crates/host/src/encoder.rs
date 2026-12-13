@@ -44,6 +44,35 @@ impl H264Encoder {
         (self.width, self.height)
     }
 
+    /// Changes the target bitrate and frame rate on the fly, without a new
+    /// keyframe (used to adapt to the network).
+    pub fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()> {
+        use openh264_sys2::{
+            SBitrateInfo, ENCODER_OPTION_BITRATE, ENCODER_OPTION_FRAME_RATE, SPATIAL_LAYER_ALL,
+        };
+        let mut info = SBitrateInfo {
+            iLayer: SPATIAL_LAYER_ALL,
+            iBitrate: bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+        };
+        let mut rate = fps as f32;
+        // SAFETY: the encoder is initialized; both options take a pointer to
+        // the value, which lives for the duration of the call.
+        let (a, b) = unsafe {
+            let api = self.inner.raw_api();
+            (
+                api.set_option(
+                    ENCODER_OPTION_BITRATE,
+                    (&mut info as *mut SBitrateInfo).cast(),
+                ),
+                api.set_option(ENCODER_OPTION_FRAME_RATE, (&mut rate as *mut f32).cast()),
+            )
+        };
+        if a != 0 || b != 0 {
+            anyhow::bail!("the encoder refused the new rate ({a}, {b})");
+        }
+        Ok(())
+    }
+
     pub fn force_keyframe(&mut self) {
         self.inner.force_intra_frame();
     }
@@ -82,5 +111,17 @@ mod tests {
             params2.is_empty() && !idr2,
             "second frame should be a P-frame"
         );
+    }
+
+    #[test]
+    fn rate_changes_without_a_keyframe() {
+        let (w, h) = (320, 240);
+        let mut enc = H264Encoder::new(w, h, 30, 2000).unwrap();
+        let frame = vec![128u8; (w * h * 3 / 2) as usize];
+        enc.encode(&frame).unwrap();
+        enc.set_rate(500, 15).unwrap();
+        let au = enc.encode(&frame).unwrap();
+        let (params, _, idr) = split_parameter_sets(&au);
+        assert!(params.is_empty() && !idr);
     }
 }

@@ -15,6 +15,8 @@ clap = { version = "4", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
 openh264 = "0.9"
+openh264-sys2 = "0.9"
+socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 getrandom = "0.3"

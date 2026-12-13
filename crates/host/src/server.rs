@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 /// Re-send the last picture at least this often, so the phone can tell a
 /// still screen from a dead connection.
 const IDLE_REFRESH: Duration = Duration::from_secs(1);
+/// Kernel send buffer per connection; see `serve`.
+const SEND_BUFFER: usize = 160 * 1024;
+
 /// File bytes sent per frame interval (about 15 MB/s at 30 fps).
 const FILE_BUDGET: usize = 512 * 1024;
 
@@ -107,6 +110,12 @@ fn serve(
     device_out: &mut Option<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
+    // A small send buffer: when the network is slow, sending blocks within
+    // a fraction of a second instead of seconds of video piling up, and the
+    // adaptive quality (adapt.rs) sees it and backs off.
+    if let Err(e) = socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER) {
+        log::debug!("could not size the send buffer: {e}");
+    }
     let guard = tls::Guard::new(&stream, ctl.stop.clone(), Some(Duration::from_secs(10)))?;
     let sock = stream.try_clone()?;
     let (conn, tls_sock) = tls::accept(host.tls.clone(), stream, &guard)?;
@@ -520,7 +529,8 @@ fn stream_loop<W: Write>(
     let (mut w, mut h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
     let mut source_size = source.size();
-    let interval = Duration::from_secs(1) / args.fps.max(1);
+    let mut adapt = crate::adapt::Adapt::new(args.bitrate_kbps, args.fps);
+    let mut interval = Duration::from_secs(1) / adapt.fps();
     let start = Instant::now();
     let mut have_picture = false;
     let mut paused = false;
@@ -629,7 +639,7 @@ fn stream_loop<W: Write>(
                             source_size.0,
                             source_size.1
                         );
-                        *encoder = H264Encoder::new(nw, nh, args.fps, args.bitrate_kbps)?;
+                        *encoder = H264Encoder::new(nw, nh, adapt.fps(), adapt.kbps())?;
                         (w, h) = (nw, nh);
                         i420 = vec![0u8; (w * h * 3 / 2) as usize];
                         write_message(
@@ -662,6 +672,7 @@ fn stream_loop<W: Write>(
         if have_picture && !paused && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
             let au = encoder.encode(&i420)?;
             if !au.is_empty() {
+                let send_started = Instant::now();
                 let pts_us = start.elapsed().as_micros() as u64;
                 let (params, frame, idr) = split_parameter_sets(&au);
                 if !params.is_empty() {
@@ -685,9 +696,19 @@ fn stream_loop<W: Write>(
                     }),
                 )?;
                 writer.flush()?;
+                adapt.sent(send_started.elapsed());
                 sent_frames += 1;
                 last_sent = Instant::now();
             }
+        }
+        // Follow the network: lower quality when sending blocks, raise it
+        // again when the network keeps up.
+        if let Some((kbps, fps)) = adapt.tick(Instant::now()) {
+            log::info!("network: now {kbps} kbit/s at up to {fps} fps");
+            if let Err(e) = encoder.set_rate(kbps, fps) {
+                log::warn!("{e:#}");
+            }
+            interval = Duration::from_secs(1) / fps;
         }
 
         // Text copied on the PC goes to the phone.
