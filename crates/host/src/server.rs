@@ -107,7 +107,14 @@ fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
     let virtual_monitor = if args.extend && args.source == crate::SourceKind::Screen {
         let (w, h) = (hello.screen_width & !1, hello.screen_height & !1);
         log::info!("extend mode: creating a {w}x{h} monitor for the phone");
-        Some(VirtualMonitor::create(w, h, args.keep_display)?)
+        match VirtualMonitor::create(w, h, args.keep_display) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                // Better a mirrored screen than none at all.
+                log::error!("second screen unavailable, mirroring instead: {e:#}");
+                None
+            }
+        }
     } else {
         None
     };
