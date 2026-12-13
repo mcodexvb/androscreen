@@ -5,6 +5,9 @@
 //! built from source) is the fallback everywhere, and takes over by itself
 //! if the hardware encoder fails mid-stream.
 
+#[cfg(windows)]
+use crate::convert::i420_to_nv12;
+use crate::convert::{nv12_to_i420, YuvLayout};
 use anyhow::{Context, Result};
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType,
@@ -30,6 +33,8 @@ pub struct H264Encoder {
     height: u32,
     fps: u32,
     kbps: u32,
+    /// Conversion buffer for a frame in the other layout.
+    scratch: Vec<u8>,
 }
 
 impl H264Encoder {
@@ -48,6 +53,7 @@ impl H264Encoder {
             height,
             fps,
             kbps: bitrate_kbps,
+            scratch: Vec::new(),
         };
         #[cfg(windows)]
         if kind != EncoderKind::Software {
@@ -83,6 +89,15 @@ impl H264Encoder {
         "software (OpenH264)".into()
     }
 
+    /// The layout `encode` takes without converting.
+    pub fn layout(&self) -> YuvLayout {
+        if self.is_hardware() {
+            YuvLayout::Nv12
+        } else {
+            YuvLayout::I420
+        }
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -112,10 +127,18 @@ impl H264Encoder {
         }
     }
 
-    pub fn encode(&mut self, i420: &[u8]) -> Result<Vec<u8>> {
+    /// Encodes one 4:2:0 frame in `layout`; best in `self.layout()`.
+    pub fn encode(&mut self, yuv: &[u8], layout: YuvLayout) -> Result<Vec<u8>> {
+        let (w, h) = (self.width as usize, self.height as usize);
         #[cfg(windows)]
-        if let Some(h) = &mut self.hw {
-            match h.encode(i420) {
+        if let Some(hw) = &mut self.hw {
+            let nv12 = if layout == YuvLayout::Nv12 {
+                yuv
+            } else {
+                i420_to_nv12(yuv, w, h, &mut self.scratch);
+                &self.scratch
+            };
+            match hw.encode_nv12(nv12) {
                 Ok(au) => return Ok(au),
                 Err(e) => {
                     log::warn!("hardware encoder failed ({e:#}); switching to software");
@@ -129,6 +152,12 @@ impl H264Encoder {
                 }
             }
         }
+        let i420 = if layout == YuvLayout::I420 {
+            yuv
+        } else {
+            nv12_to_i420(yuv, w, h, &mut self.scratch);
+            &self.scratch
+        };
         match &mut self.soft {
             Some(s) => s.encode(i420),
             None => anyhow::bail!("no encoder"),

@@ -305,9 +305,16 @@ impl HwEncoder {
         Ok(())
     }
 
-    /// Encodes one I420 frame; returns Annex-B data (possibly empty while
-    /// the encoder is still working on it; it then comes with the next call).
+    /// Encodes one I420 frame (used by the self-test).
     pub fn encode(&mut self, i420: &[u8]) -> Result<Vec<u8>> {
+        let mut nv12 = Vec::new();
+        crate::convert::i420_to_nv12(i420, self.width as usize, self.height as usize, &mut nv12);
+        self.encode_nv12(&nv12)
+    }
+
+    /// Encodes one NV12 frame; returns Annex-B data (possibly empty while
+    /// the encoder is still working on it; it then comes with the next call).
+    pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
         if !self.started {
             bail!("encoder stopped");
         }
@@ -326,7 +333,6 @@ impl HwEncoder {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.need_input -= 1;
-        let nv12 = i420_to_nv12(i420, self.width as usize, self.height as usize);
         unsafe {
             let buffer = MFCreateMemoryBuffer(nv12.len() as u32)?;
             let mut ptr = std::ptr::null_mut();
@@ -386,18 +392,6 @@ fn has_idr(au: &[u8]) -> bool {
 fn has_sps(au: &[u8]) -> bool {
     au.windows(4)
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1f == 7)
-}
-
-pub fn i420_to_nv12(i420: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let (y, uv) = i420.split_at(w * h);
-    let (u, v) = uv.split_at(w * h / 4);
-    let mut out = Vec::with_capacity(w * h * 3 / 2);
-    out.extend_from_slice(y);
-    for (a, b) in u.iter().zip(v) {
-        out.push(*a);
-        out.push(*b);
-    }
-    out
 }
 
 /// The hardware H.264 encoders Windows offers, best first.
@@ -461,7 +455,9 @@ mod tests {
         let mut i420 = vec![1u8; w * h];
         i420.extend([2, 3]);
         i420.extend([4, 5]);
-        assert_eq!(i420_to_nv12(&i420, w, h)[8..], [2, 4, 3, 5]);
+        let mut nv12 = Vec::new();
+        crate::convert::i420_to_nv12(&i420, w, h, &mut nv12);
+        assert_eq!(nv12[8..], [2, 4, 3, 5]);
     }
 
     #[test]

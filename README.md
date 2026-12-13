@@ -291,6 +291,12 @@ switches to OpenH264 (software) by itself. Choose it in the PC app under
 **Display > Encoder**, or with `--encoder auto|hardware|software`. The
 Activity page shows which one is in use.
 
+Only what changes is processed: Windows reports which parts of the screen
+changed, and only those rows are read back from the graphics card and
+converted (on several CPU cores, straight into the encoder's NV12 format). A
+still screen sends nothing but a refresh now and then, and typing or a moving
+pointer costs a small part of a full frame.
+
 ## Known limitations
 
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware

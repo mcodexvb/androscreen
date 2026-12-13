@@ -2,7 +2,7 @@
 
 use crate::approve::Approver;
 use crate::capture;
-use crate::convert::{bgra_to_i420, fit_size};
+use crate::convert::{bgra_to_yuv, fit_size};
 use crate::encoder::H264Encoder;
 use crate::extend::VirtualMonitor;
 use crate::identity::{Identity, PairedDevices};
@@ -818,7 +818,11 @@ fn stream_loop<W: Write>(
     extras: &mut Extras,
 ) -> Result<()> {
     let (mut w, mut h) = encoder.size();
-    let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
+    // The picture being sent, in the encoder's layout. Only the rows that
+    // changed are converted again; `full` forces a whole new picture.
+    let mut yuv = vec![0u8; (w * h * 3 / 2) as usize];
+    let mut layout = encoder.layout();
+    let mut full = true;
     let mut source_size = source.size();
     let mut adapt = crate::adapt::Adapt::new(args.bitrate_kbps, args.fps);
     let mut interval = Duration::from_secs(1) / adapt.fps();
@@ -935,7 +939,9 @@ fn stream_loop<W: Write>(
                         *encoder =
                             H264Encoder::new(args.encoder, nw, nh, adapt.fps(), adapt.kbps())?;
                         (w, h) = (nw, nh);
-                        i420 = vec![0u8; (w * h * 3 / 2) as usize];
+                        yuv = vec![0u8; (w * h * 3 / 2) as usize];
+                        layout = encoder.layout();
+                        full = true;
                         write_message(
                             writer,
                             &Message::StreamConfig(StreamConfig {
@@ -947,7 +953,13 @@ fn stream_loop<W: Write>(
                         )?;
                     }
                 }
-                bgra_to_i420(&frame, w, h, &mut i420);
+                // The encoder may have switched to software mid-stream.
+                if encoder.layout() != layout {
+                    layout = encoder.layout();
+                    full = true;
+                }
+                bgra_to_yuv(&frame, w, h, &mut yuv, layout, full);
+                full = false;
                 have_picture = true;
                 true
             }
@@ -964,7 +976,7 @@ fn stream_loop<W: Write>(
         }
 
         if have_picture && !paused && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
-            let au = encoder.encode(&i420)?;
+            let au = encoder.encode(&yuv, layout)?;
             if !au.is_empty() {
                 let send_started = Instant::now();
                 let pts_us = start.elapsed().as_micros() as u64;

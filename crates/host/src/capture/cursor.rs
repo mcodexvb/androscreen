@@ -24,7 +24,7 @@ pub struct Shape {
 }
 
 impl Shape {
-    fn visible_height(&self) -> u32 {
+    pub fn visible_height(&self) -> u32 {
         match self.kind {
             ShapeKind::Monochrome => self.height / 2,
             _ => self.height,
