@@ -75,6 +75,7 @@ class StreamClient(
     private var socket: java.net.Socket? = null
     private var out: DataOutputStream? = null
     private val queue = java.util.concurrent.LinkedBlockingQueue<Protocol.Frame>()
+    @Volatile private var cameraSkipping = false
     private var writer: Thread? = null
 
     fun start() {
@@ -100,6 +101,28 @@ class StreamClient(
     fun sendInk(kind: Int, color: Int = 0, width: Float = 0f, x: Float = 0f, y: Float = 0f) {
         send(Protocol.INK, Protocol.ink(kind, color, width, x, y))
     }
+
+    fun sendCameraVideo(flags: Int, ptsUs: Long, data: ByteArray) {
+        // Don't let camera video pile up behind a slow network: drop
+        // non-key frames while the queue is long (the PC waits for the next keyframe).
+        val key = (flags and (Protocol.VIDEO_FLAG_KEYFRAME or Protocol.VIDEO_FLAG_CONFIG)) != 0
+        if (!key && (cameraSkipping || queue.size > 30)) {
+            // Once a frame is dropped, the rest until the next keyframe would decode wrong.
+            cameraSkipping = true
+            return
+        }
+        if (key) cameraSkipping = false
+        send(Protocol.CAMERA_VIDEO, CaptureProtocol.video(flags, ptsUs, data))
+    }
+
+    fun sendCameraState(state: JSONObject) = send(Protocol.CAMERA_STATE, state.toString().toByteArray(Charsets.UTF_8))
+
+    fun sendMicAudio(ptsUs: Long, pcm: ByteArray) {
+        if (queue.size > 60) return
+        send(Protocol.MIC_AUDIO, CaptureProtocol.audio(ptsUs, pcm))
+    }
+
+    fun sendMicState(state: JSONObject) = send(Protocol.MIC_STATE, state.toString().toByteArray(Charsets.UTF_8))
 
     fun sendText(text: String) {
         if (text.isNotEmpty()) send(Protocol.TEXT, text.toByteArray(Charsets.UTF_8))

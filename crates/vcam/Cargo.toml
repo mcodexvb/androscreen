@@ -1,0 +1,28 @@
+[package]
+name = "androscreen-vcam"
+version.workspace = true
+edition.workspace = true
+description = "AndroScreen's Windows virtual camera: a Media Foundation media source that shows the tablet's camera"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+androscreen-camshare = { path = "../camshare" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+] }

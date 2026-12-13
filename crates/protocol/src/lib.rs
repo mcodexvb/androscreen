@@ -105,6 +105,14 @@ pub mod msg_type {
     pub const INK: u8 = 0x79;
     /// Host -> client, JSON [`super::AppContext`]: the app in front on the PC changed.
     pub const APP_CONTEXT: u8 = 0x7A;
+    /// Client -> host, JSON [`super::CaptureState`]: the phone's camera stream started or stopped.
+    pub const CAMERA_STATE: u8 = 0x80;
+    /// Client -> host, [`super::VideoPacket`]: H.264 from the phone's camera.
+    pub const CAMERA_VIDEO: u8 = 0x82;
+    /// Client -> host, JSON [`super::CaptureState`]: the phone's microphone started or stopped.
+    pub const MIC_STATE: u8 = 0x83;
+    /// Client -> host: pts u64 BE (µs), then 16-bit little-endian PCM.
+    pub const MIC_AUDIO: u8 = 0x85;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -615,6 +623,26 @@ pub struct AppContext {
     pub slideshow: bool,
 }
 
+/// The phone's camera or microphone stream started (`on`) or stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CaptureState {
+    pub on: bool,
+    /// Camera: picture size and how far to turn it clockwise to stand upright.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub rotation: u32,
+    #[serde(default)]
+    pub front: bool,
+    /// Microphone: sample rate and channels.
+    #[serde(default)]
+    pub rate: u32,
+    #[serde(default)]
+    pub channels: u32,
+}
+
 /// Announces a file the sender is about to send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -660,6 +688,13 @@ pub enum Message {
     SelectDisplay(u8),
     Ink(InkEvent),
     AppContext(AppContext),
+    CameraState(CaptureState),
+    CameraVideo(VideoPacket),
+    MicState(CaptureState),
+    MicAudio {
+        pts_us: u64,
+        pcm: Vec<u8>,
+    },
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -700,6 +735,18 @@ impl Message {
                 APP_CONTEXT,
                 serde_json::to_vec(c).map_err(io::Error::other)?,
             ),
+            Message::CameraState(c) => (
+                CAMERA_STATE,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::CameraVideo(v) => (CAMERA_VIDEO, v.encode()),
+            Message::MicState(c) => (MIC_STATE, serde_json::to_vec(c).map_err(io::Error::other)?),
+            Message::MicAudio { pts_us, pcm } => {
+                let mut p = Vec::with_capacity(8 + pcm.len());
+                p.extend_from_slice(&pts_us.to_be_bytes());
+                p.extend_from_slice(pcm);
+                (MIC_AUDIO, p)
+            }
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -758,6 +805,20 @@ impl Message {
             DISPLAYS => Message::Displays(serde_json::from_slice(payload).map_err(json_err)?),
             SELECT_DISPLAY => Message::SelectDisplay(payload.first().copied().unwrap_or(0)),
             APP_CONTEXT => Message::AppContext(serde_json::from_slice(payload).map_err(json_err)?),
+            CAMERA_STATE => {
+                Message::CameraState(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            CAMERA_VIDEO => Message::CameraVideo(VideoPacket::decode(payload)?),
+            MIC_STATE => Message::MicState(serde_json::from_slice(payload).map_err(json_err)?),
+            MIC_AUDIO => {
+                if payload.len() < 8 {
+                    return Err(invalid("audio packet too short"));
+                }
+                Message::MicAudio {
+                    pts_us: u64::from_be_bytes(payload[..8].try_into().unwrap()),
+                    pcm: payload[8..].to_vec(),
+                }
+            }
             INK => match InkEvent::decode(payload) {
                 Ok(e) => Message::Ink(e),
                 Err(_) => Message::Unknown(INK),
@@ -888,6 +949,17 @@ mod tests {
             current: 1,
         }));
         roundtrip(Message::SelectDisplay(1));
+        roundtrip(Message::CameraState(CaptureState {
+            on: true,
+            width: 1280,
+            height: 720,
+            rotation: 90,
+            ..Default::default()
+        }));
+        roundtrip(Message::MicAudio {
+            pts_us: 20_000,
+            pcm: vec![1, 2, 3, 4],
+        });
         roundtrip(Message::AppContext(AppContext {
             exe: "powerpnt.exe".into(),
             name: "PowerPoint".into(),

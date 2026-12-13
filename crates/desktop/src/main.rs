@@ -82,6 +82,8 @@ struct Snapshot {
     log: Vec<String>,
     /// "Scan to connect" QR code (SVG), or empty without a network address.
     qr_svg: String,
+    /// The virtual camera is installed.
+    camera_ready: bool,
 }
 
 fn changed(app: &AppHandle) {
@@ -300,6 +302,7 @@ async fn get_state(app: AppHandle, state: State<'_, App>) -> Result<Snapshot, St
         pairing: state.approver.pending(),
         log: logger::recent(),
         qr_svg,
+        camera_ready: camera::is_set_up(),
     })
 }
 
@@ -400,13 +403,138 @@ async fn allow_all_networks() -> Result<String, String> {
     firewall::allow_all_networks()
 }
 
+/// Installs the virtual camera (copies its DLL where only admins can change
+/// it, then registers it). Asks for admin rights.
+#[tauri::command]
+async fn setup_camera(app: AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let dll = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join(camera::DLL);
+    camera::setup(&dll)
+}
+
+#[tauri::command]
+async fn remove_camera() -> Result<String, String> {
+    camera::remove()
+}
+
+/// Runs a batch script with admin rights (one Windows prompt) and returns its
+/// exit code; 1223 means the prompt was declined.
 #[cfg(windows)]
-mod firewall {
+mod elevated {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    pub fn run(name: &str, script: &str) -> Result<Option<i32>, String> {
+        let path = std::env::temp_dir().join(format!("androscreen-{name}.cmd"));
+        std::fs::write(&path, script).map_err(|e| e.to_string())?;
+        let ps = format!(
+            "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
+            path.display()
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&path);
+        Ok(status?.code())
+    }
+
+    /// Paths go into a batch script inside double quotes.
+    pub fn safe_path(p: &str) -> Result<(), String> {
+        if p.contains(['"', '\'', '%', '^', '&', '|', '<', '>', '!']) {
+            Err(format!("unexpected path: {p}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod camera {
+    use std::path::{Path, PathBuf};
+
+    pub const DLL: &str = "androscreen_vcam.dll";
+
+    fn installed() -> PathBuf {
+        let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
+        PathBuf::from(pf).join("AndroScreen").join(DLL)
+    }
+
+    pub fn is_set_up() -> bool {
+        installed().exists()
+    }
+
+    pub fn setup(src: &Path) -> Result<String, String> {
+        if !src.exists() {
+            return Err(
+                "The camera part is missing from this install. Reinstall AndroScreen.".into(),
+            );
+        }
+        let src = src.display().to_string();
+        let dst = installed();
+        let dir = dst.parent().unwrap().display().to_string();
+        let dst = dst.display().to_string();
+        super::elevated::safe_path(&src)?;
+        super::elevated::safe_path(&dst)?;
+        // Program Files, not the per-user install folder: Windows' camera
+        // service loads this DLL, so ordinary programs must not be able to replace it.
+        let script = format!(
+            "@echo off\r\n\
+             if not exist \"{dir}\" mkdir \"{dir}\" || exit /b 2\r\n\
+             copy /y \"{src}\" \"{dst}\" >nul || exit /b 3\r\n\
+             regsvr32 /s \"{dst}\" || exit /b 4\r\n"
+        );
+        match super::elevated::run("camera", &script)? {
+            Some(0) => {
+                log::info!("camera: set up at {dst}");
+                Ok("Done. Turn on \"Camera to PC\" on the tablet.".into())
+            }
+            Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
+            Some(3) => Err("Could not update the camera while an app is using it. Close apps that use the camera and try again.".into()),
+            other => Err(format!("Could not set up the camera (code {other:?}).")),
+        }
+    }
+
+    pub fn remove() -> Result<String, String> {
+        let dst = installed().display().to_string();
+        super::elevated::safe_path(&dst)?;
+        let script = format!(
+            "@echo off\r\n\
+             regsvr32 /u /s \"{dst}\"\r\n\
+             del /f /q \"{dst}\" || exit /b 3\r\n"
+        );
+        match super::elevated::run("camera", &script)? {
+            Some(0) => Ok("The AndroScreen camera was removed.".into()),
+            Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
+            Some(3) => Err("Close apps that use the camera, then try again.".into()),
+            other => Err(format!("Could not remove the camera (code {other:?}).")),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod camera {
+    pub const DLL: &str = "androscreen_vcam.dll";
+    pub fn is_set_up() -> bool {
+        false
+    }
+    pub fn setup(_: &std::path::Path) -> Result<String, String> {
+        Err("The virtual camera is only available on Windows 11.".into())
+    }
+    pub fn remove() -> Result<String, String> {
+        Ok("Nothing to do on this system.".into())
+    }
+}
+
+#[cfg(windows)]
+mod firewall {
     pub fn allow_all_networks() -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe = exe.display().to_string();
@@ -420,19 +548,7 @@ mod firewall {
              netsh advfirewall firewall delete rule name=all program=\"{exe}\" >nul 2>&1\r\n\
              netsh advfirewall firewall add rule name=\"AndroScreen\" dir=in action=allow program=\"{exe}\" enable=yes profile=any >nul || exit /b 1\r\n"
         );
-        let path = std::env::temp_dir().join("androscreen-firewall.cmd");
-        std::fs::write(&path, script).map_err(|e| e.to_string())?;
-        let ps = format!(
-            "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
-            path.display()
-        );
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        match status.code() {
+        match super::elevated::run("firewall", &script)? {
             Some(0) => {
                 log::info!("firewall: AndroScreen allowed on all networks");
                 Ok("Done. Phones can now connect on any network.".into())
@@ -531,6 +647,8 @@ fn main() {
             answer_pairing,
             set_autostart,
             allow_all_networks,
+            setup_camera,
+            remove_camera,
             pick_and_send_files
         ])
         .setup(move |app| {

@@ -337,6 +337,16 @@ class MainActivity : Activity(), Session.Ui {
                     Session.client?.requestScreenshot()
                 },
                 QuickMenu.Item("Send files") { menu.close(); pickFiles() },
+                QuickMenu.Item("Camera to PC", { Session.cameraOn }) {
+                    if (Session.cameraOn) Session.stopCamera() else withPermission(Manifest.permission.CAMERA) { Session.startCamera() }
+                },
+                QuickMenu.Item("Mic to PC", { Session.micOn }) {
+                    if (Session.micOn) Session.stopMic() else withPermission(Manifest.permission.RECORD_AUDIO) { Session.startMic() }
+                },
+            ) + (if (Session.cameraOn) listOf(
+                QuickMenu.Item(if (Session.cameraFront) "Use back camera" else "Use front camera") {
+                    Session.startCamera(!Session.cameraFront)
+                }) else emptyList()) + listOf(
             ) + (if (Session.displays.size > 1) listOf(
                 QuickMenu.Item("Switch screen") { menu.close(); chooseDisplay() }) else emptyList())),
             QuickMenu.Section("Session", listOf(
@@ -345,6 +355,30 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Disconnect") { menu.close(); confirmDisconnect() },
             )),
         )
+    }
+
+    private var afterPermission: (() -> Unit)? = null
+
+    /** Runs [then] once [permission] is granted, asking first if needed. */
+    private fun withPermission(permission: String, then: () -> Unit) {
+        if (checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            then()
+        } else {
+            afterPermission = then
+            requestPermissions(arrayOf(permission), CAPTURE_PERMISSION)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != CAPTURE_PERMISSION) return
+        val then = afterPermission
+        afterPermission = null
+        if (grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            then?.invoke()
+        } else {
+            Session.toast("AndroScreen needs that permission to share it with the PC. You can allow it in Android Settings > Apps.")
+        }
     }
 
     private fun runTool(a: AppTools.Action) {
@@ -1176,6 +1210,7 @@ class MainActivity : Activity(), Session.Ui {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         root.post { layoutSurface() }
+        Session.displayRotated()
     }
 
     /** Letterbox the video so it keeps its aspect ratio. */
@@ -1362,6 +1397,7 @@ class MainActivity : Activity(), Session.Ui {
 
     companion object {
         private const val PICK_FILES = 7
+        private const val CAPTURE_PERMISSION = 11
         private val BACKGROUND = Color.rgb(11, 15, 25)
         private val SURFACE_2 = Color.rgb(55, 65, 81)
         private val ACCENT = Color.rgb(37, 99, 235)

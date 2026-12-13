@@ -23,6 +23,8 @@ PC by touching the phone. Windows first, Linux later.
 crates/protocol   wire protocol shared by host and phone (Rust, mirrored in Kotlin)
 crates/host       PC host library + `androscreen` command-line tool: capture (DXGI Desktop
                   Duplication), H.264 encode, TLS server, touch injection, virtual monitor
+crates/camshare   shared-memory layout between the host and the virtual camera
+crates/vcam       Windows 11 virtual camera (Media Foundation media source DLL)
 crates/desktop    AndroScreen desktop app (Tauri 2): tray icon, settings window, pairing dialog
 android/          phone app: connects, decodes with MediaCodec, sends touch events
 ```
@@ -179,6 +181,24 @@ The PC app's **Home** page shows a QR code. On the tablet tap **Scan QR code** a
 ### Tools for the app you're using
 
 The tablet knows which app is in front on the PC (only the program's name and type are sent, never window titles) and puts tools for it at the top of the quick menu: PowerPoint, browsers (back, tabs, zoom), Word and Notepad (bold, italic, find), Excel (sheets, fill down), drawing apps (brush, eraser, undo, zoom), PDF readers (pages, annotate), video players (play/pause, seek), code editors and File Explorer. When a PowerPoint slide show starts, the presenter bar opens by itself and closes when the show ends. Turn this off in Settings ("Show tools for the app I'm using on the PC").
+
+### Tablet camera and microphone for PC apps
+
+Open the menu on the tablet and tap **Share > Camera to PC** or **Mic to PC**.
+They only start from a tap on the tablet; the PC can't turn them on.
+
+- **Camera:** apps on the PC (Teams, Zoom, the Camera app, OBS) see
+  **AndroScreen Camera**. It needs Windows 11 and a one-time setup: in the PC
+  app, open **Display** and click **Set up camera** (one admin prompt). The
+  camera part is installed in `C:\Program Files\AndroScreen`, so ordinary
+  programs can't replace what Windows' camera service loads. When the tablet
+  camera is off, the camera shows a dark picture.
+- **Microphone:** install the free [VB-CABLE](https://vb-audio.com/Cable/)
+  driver once. AndroScreen plays the tablet microphone into **CABLE Input**;
+  pick **CABLE Output** as the microphone in your app.
+
+If the PC or the network falls behind, camera frames and audio are dropped
+rather than delayed, and a problem with either never stops the screen.
 
 ### Presentation mode
 

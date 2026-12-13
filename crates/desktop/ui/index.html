@@ -107,6 +107,12 @@
           <input type="checkbox" id="share-clipboard"></label>
       </div>
       <div class="card">
+        <h3>Tablet camera and microphone</h3>
+        <p class="hint">Turn them on from the tablet's menu (Share &gt; Camera to PC, Mic to PC). Apps on this PC then see <b>AndroScreen Camera</b>, and <b>CABLE Output</b> as a microphone.</p>
+        <div class="inline"><button id="camera-setup">Set up camera</button> <button id="camera-remove" class="hidden">Remove camera</button> <span class="hint" id="camera-result"></span></div>
+        <p class="hint">The camera needs Windows 11 and a one-time setup with an admin prompt. The microphone needs the free <b>VB-CABLE</b> driver from vb-audio.com.</p>
+      </div>
+      <div class="card">
         <h3>Files</h3>
         <p class="hint">Files from the tablet are saved in Downloads\AndroScreen, screenshots in Pictures\AndroScreen. To send files to the tablet, drop them on this window or:</p>
         <div class="inline"><button id="send-files">Send files…</button> <span class="hint" id="send-result"></span></div>

@@ -426,6 +426,22 @@ fn read_loop(
     clipboard: share::SharedClipboard,
 ) {
     let mut files = share::FileReceiver::new(share::download_dir());
+    // Started on first use; the tablet only sends camera or microphone data
+    // after its user turned them on there.
+    let mut media: Option<crate::media::Media> = None;
+    let media_notices = tx.clone();
+    let mut media = move |ev: crate::media::MediaEvent| {
+        media
+            .get_or_insert_with(|| {
+                let n = std::sync::Mutex::new(media_notices.clone());
+                crate::media::Media::spawn(move |t| {
+                    if let Ok(n) = n.lock() {
+                        let _ = n.send(Incoming::Notice(t));
+                    }
+                })
+            })
+            .send(ev)
+    };
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
@@ -505,6 +521,25 @@ fn read_loop(
                 None => continue,
             },
             Message::Pong(_) => continue,
+            Message::CameraState(s) => {
+                media(crate::media::MediaEvent::CameraState(s));
+                continue;
+            }
+            Message::CameraVideo(p) => {
+                media(crate::media::MediaEvent::CameraVideo(p));
+                continue;
+            }
+            Message::MicState(s) => {
+                media(crate::media::MediaEvent::MicState(s));
+                continue;
+            }
+            Message::MicAudio { pcm, .. } => {
+                // At most a second of 48 kHz stereo per packet.
+                if pcm.len() <= 48_000 * 4 {
+                    media(crate::media::MediaEvent::MicAudio(pcm));
+                }
+                continue;
+            }
             other => {
                 log::debug!("ignoring {other:?}");
                 continue;

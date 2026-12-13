@@ -45,9 +45,11 @@ jobs:
           node-version: 22
       - run: cargo clippy -p androscreen-desktop --all-targets -- -D warnings
       - run: cargo test -p androscreen-desktop
+      - name: Build the virtual camera
+        run: cargo build --release -p androscreen-vcam
       - name: Build installer
         working-directory: crates/desktop
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.camera.conf.json
       - name: Collect installer
         shell: bash
         run: |
