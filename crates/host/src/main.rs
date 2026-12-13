@@ -8,6 +8,7 @@ mod adb;
 mod capture;
 mod convert;
 mod encoder;
+mod extend;
 mod input;
 mod server;
 
@@ -43,6 +44,15 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = default_source())]
     pub source: SourceKind,
 
+    /// Extend the desktop onto the phone as a new monitor instead of
+    /// mirroring one (needs the Virtual Display Driver).
+    #[arg(long)]
+    pub extend: bool,
+
+    /// With --extend: keep the virtual monitor after the phone disconnects.
+    #[arg(long)]
+    pub keep_display: bool,
+
     /// Index of the monitor to mirror (see --list-displays).
     #[arg(long, default_value_t = 0)]
     pub display: usize,
@@ -60,7 +70,7 @@ pub struct Args {
     pub bitrate_kbps: u32,
 
     /// Cap for the longer side of the video, in pixels.
-    #[arg(long, default_value_t = 1920)]
+    #[arg(long, default_value_t = 2560)]
     pub max_size: u32,
 
     /// Run `adb reverse` so a USB-connected phone can reach this PC.
