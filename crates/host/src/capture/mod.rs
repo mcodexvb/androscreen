@@ -6,6 +6,8 @@ use crate::{Args, SourceKind};
 use anyhow::Result;
 use std::time::Duration;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cursor;
 #[cfg(windows)]
 mod dxgi;
 mod test_pattern;
