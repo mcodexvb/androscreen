@@ -24,5 +24,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_WindowsAndMessaging",
 ] }

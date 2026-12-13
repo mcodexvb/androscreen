@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 pub mod h264;
 
 /// Bumped on any incompatible change to the framing or message layout.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default TCP port. With USB, `adb reverse tcp:27183 tcp:27183` makes the
 /// phone's `127.0.0.1:27183` reach the PC.
@@ -111,6 +111,10 @@ pub enum TouchAction {
     Up = 2,
     /// The gesture was cancelled (e.g. the app lost focus): release everything.
     Cancel = 3,
+    /// Pen only: hovering above the screen without touching it.
+    HoverMove = 4,
+    /// Pen only: moved out of hover range.
+    HoverExit = 5,
 }
 
 impl TryFrom<u8> for TouchAction {
@@ -121,8 +125,31 @@ impl TryFrom<u8> for TouchAction {
             1 => Self::Move,
             2 => Self::Up,
             3 => Self::Cancel,
+            4 => Self::HoverMove,
+            5 => Self::HoverExit,
             _ => return Err(invalid("unknown touch action")),
         })
+    }
+}
+
+/// What is touching the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tool {
+    Finger = 0,
+    Pen = 1,
+    /// The eraser end of a pen (or a pen with its eraser button held).
+    Eraser = 2,
+}
+
+impl From<u8> for Tool {
+    fn from(v: u8) -> Self {
+        match v {
+            1 => Self::Pen,
+            2 => Self::Eraser,
+            // Unknown tools (mouse, palm...) are treated as a finger.
+            _ => Self::Finger,
+        }
     }
 }
 
@@ -132,18 +159,26 @@ impl TryFrom<u8> for TouchAction {
 pub struct TouchEvent {
     pub action: TouchAction,
     pub pointer_id: u8,
+    pub tool: Tool,
+    /// Bit flags, see [`TouchEvent::BUTTON_BARREL`].
+    pub buttons: u8,
     pub x: f32,
     pub y: f32,
+    /// 0.0..=1.0; fingers usually report 1.0 or a rough estimate.
     pub pressure: f32,
 }
 
 impl TouchEvent {
-    pub const SIZE: usize = 14;
+    pub const SIZE: usize = 16;
+    /// The pen's side (barrel) button is held.
+    pub const BUTTON_BARREL: u8 = 0b01;
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::SIZE);
         out.push(self.action as u8);
         out.push(self.pointer_id);
+        out.push(self.tool as u8);
+        out.push(self.buttons);
         out.extend_from_slice(&self.x.to_be_bytes());
         out.extend_from_slice(&self.y.to_be_bytes());
         out.extend_from_slice(&self.pressure.to_be_bytes());
@@ -158,9 +193,11 @@ impl TouchEvent {
         Ok(Self {
             action: TouchAction::try_from(p[0])?,
             pointer_id: p[1],
-            x: f(2),
-            y: f(6),
-            pressure: f(10),
+            tool: Tool::from(p[2]),
+            buttons: p[3],
+            x: f(4),
+            y: f(8),
+            pressure: f(12),
         })
     }
 }
@@ -299,6 +336,8 @@ mod tests {
         roundtrip(Message::Touch(TouchEvent {
             action: TouchAction::Move,
             pointer_id: 3,
+            tool: Tool::Pen,
+            buttons: TouchEvent::BUTTON_BARREL,
             x: 0.25,
             y: 0.75,
             pressure: 0.5,
@@ -314,13 +353,15 @@ mod tests {
         let ev = TouchEvent {
             action: TouchAction::Down,
             pointer_id: 1,
+            tool: Tool::Pen,
+            buttons: TouchEvent::BUTTON_BARREL,
             x: 0.5,
             y: 1.0,
             pressure: 1.0,
         };
         assert_eq!(
             ev.encode(),
-            vec![0, 1, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0x3f, 0x80, 0, 0]
+            vec![0, 1, 1, 1, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0x3f, 0x80, 0, 0]
         );
     }
 

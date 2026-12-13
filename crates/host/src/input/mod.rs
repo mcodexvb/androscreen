@@ -1,0 +1,587 @@
+//! Turns touch events from the phone into OS input on the mirrored monitor.
+//!
+//! The trackers here are platform-independent: they keep the state of every
+//! finger and the pen, and produce complete input frames. A platform
+//! [`Injector`] then hands those frames to the OS (Windows: synthetic pointer
+//! devices, see `windows.rs`).
+
+use androscreen_protocol::{Tool, TouchAction, TouchEvent};
+use anyhow::Result;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+#[cfg(windows)]
+mod windows;
+
+/// Windows supports at most 10 simultaneous injected touch contacts... per
+/// device we create; phones rarely report more.
+pub const MAX_CONTACTS: usize = 10;
+
+/// Held contacts are re-sent this often so the OS doesn't time them out
+/// while a finger rests without moving.
+const KEEPALIVE: Duration = Duration::from_millis(100);
+
+/// A monitor's rectangle in desktop pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    /// Maps normalized 0..=1 coordinates onto a pixel inside this rectangle.
+    pub fn map(&self, x: f32, y: f32) -> (i32, i32) {
+        let cx = x.clamp(0.0, 1.0) * (self.width - 1).max(0) as f32;
+        let cy = y.clamp(0.0, 1.0) * (self.height - 1).max(0) as f32;
+        (self.left + cx.round() as i32, self.top + cy.round() as i32)
+    }
+}
+
+/// Pointer state flags for one contact in one frame. Mirrors the Windows
+/// POINTER_FLAG_* set, which is also a sensible model for other OSes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Flags {
+    pub down: bool,
+    pub update: bool,
+    pub up: bool,
+    pub in_range: bool,
+    pub in_contact: bool,
+    pub canceled: bool,
+}
+
+impl Flags {
+    const DOWN: Flags = Flags {
+        down: true,
+        update: false,
+        up: false,
+        in_range: true,
+        in_contact: true,
+        canceled: false,
+    };
+    const HELD: Flags = Flags {
+        down: false,
+        update: true,
+        up: false,
+        in_range: true,
+        in_contact: true,
+        canceled: false,
+    };
+    const UP: Flags = Flags {
+        down: false,
+        update: false,
+        up: true,
+        in_range: false,
+        in_contact: false,
+        canceled: false,
+    };
+    const HOVER: Flags = Flags {
+        down: false,
+        update: true,
+        up: false,
+        in_range: true,
+        in_contact: false,
+        canceled: false,
+    };
+    const OUT: Flags = Flags {
+        down: false,
+        update: true,
+        up: false,
+        in_range: false,
+        in_contact: false,
+        canceled: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchContact {
+    /// 0..MAX_CONTACTS, stable for the life of the contact.
+    pub slot: u32,
+    pub x: i32,
+    pub y: i32,
+    pub pressure: f32,
+    pub flags: Flags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenSample {
+    pub x: i32,
+    pub y: i32,
+    pub pressure: f32,
+    pub flags: Flags,
+    pub barrel: bool,
+    pub eraser: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    id: u8,
+    x: i32,
+    y: i32,
+    pressure: f32,
+}
+
+/// Multi-touch state. Every frame it returns contains *all* active contacts,
+/// which is what Windows expects from a touch injection.
+#[derive(Default)]
+pub struct TouchTracker {
+    slots: [Option<Slot>; MAX_CONTACTS],
+}
+
+impl TouchTracker {
+    pub fn active(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    fn find(&self, id: u8) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.is_some_and(|s| s.id == id))
+    }
+
+    fn frame(&self, changed: usize, changed_flags: Flags) -> Vec<TouchContact> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                s.map(|s| TouchContact {
+                    slot: i as u32,
+                    x: s.x,
+                    y: s.y,
+                    pressure: s.pressure,
+                    flags: if i == changed {
+                        changed_flags
+                    } else {
+                        Flags::HELD
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Applies one event. Returns the frame to inject, if any.
+    pub fn handle(
+        &mut self,
+        action: TouchAction,
+        id: u8,
+        (x, y): (i32, i32),
+        pressure: f32,
+    ) -> Option<Vec<TouchContact>> {
+        match action {
+            TouchAction::Down | TouchAction::Move => {
+                let (index, flags) = match self.find(id) {
+                    Some(i) => (i, Flags::HELD),
+                    // A Move for an unknown finger means we missed its Down; start it.
+                    None => (self.slots.iter().position(Option::is_none)?, Flags::DOWN),
+                };
+                self.slots[index] = Some(Slot { id, x, y, pressure });
+                Some(self.frame(index, flags))
+            }
+            TouchAction::Up => {
+                let index = self.find(id)?;
+                if let Some(s) = self.slots[index].as_mut() {
+                    s.x = x;
+                    s.y = y;
+                }
+                let frame = self.frame(index, Flags::UP);
+                self.slots[index] = None;
+                Some(frame)
+            }
+            TouchAction::Cancel => self.cancel_all(),
+            TouchAction::HoverMove | TouchAction::HoverExit => None,
+        }
+    }
+
+    /// Lifts every finger, marking the gesture as cancelled.
+    pub fn cancel_all(&mut self) -> Option<Vec<TouchContact>> {
+        if self.active() == 0 {
+            return None;
+        }
+        let mut frame = self.frame(usize::MAX, Flags::HELD);
+        for c in &mut frame {
+            c.flags = Flags {
+                canceled: true,
+                ..Flags::UP
+            };
+        }
+        self.slots = Default::default();
+        Some(frame)
+    }
+
+    /// The current contacts, unchanged, for the keep-alive.
+    pub fn refresh(&self) -> Option<Vec<TouchContact>> {
+        (self.active() > 0).then(|| self.frame(usize::MAX, Flags::HELD))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PenState {
+    Away,
+    Hovering,
+    Touching,
+}
+
+/// Single-pen state machine: away -> hovering -> touching and back.
+pub struct PenTracker {
+    state: PenState,
+    last: Option<PenSample>,
+}
+
+impl Default for PenTracker {
+    fn default() -> Self {
+        Self {
+            state: PenState::Away,
+            last: None,
+        }
+    }
+}
+
+impl PenTracker {
+    /// Applies one event. Returns the samples to inject, in order.
+    pub fn handle(&mut self, ev: &TouchEvent, (x, y): (i32, i32)) -> Vec<PenSample> {
+        let mut out = Vec::with_capacity(2);
+        let sample = |flags: Flags| PenSample {
+            x,
+            y,
+            pressure: ev.pressure,
+            flags,
+            barrel: ev.buttons & TouchEvent::BUTTON_BARREL != 0,
+            eraser: ev.tool == Tool::Eraser,
+        };
+        let lift = |flags: Flags| PenSample {
+            flags,
+            pressure: 0.0,
+            ..sample(flags)
+        };
+        match ev.action {
+            TouchAction::Down => {
+                out.push(sample(Flags::DOWN));
+                self.state = PenState::Touching;
+            }
+            TouchAction::Move => {
+                let flags = if self.state == PenState::Touching {
+                    Flags::HELD
+                } else {
+                    Flags::DOWN
+                };
+                out.push(sample(flags));
+                self.state = PenState::Touching;
+            }
+            TouchAction::Up => {
+                if self.state == PenState::Touching {
+                    out.push(lift(Flags {
+                        in_range: true,
+                        ..Flags::UP
+                    }));
+                }
+                self.state = PenState::Hovering;
+            }
+            TouchAction::HoverMove => {
+                if self.state == PenState::Touching {
+                    out.push(lift(Flags {
+                        in_range: true,
+                        ..Flags::UP
+                    }));
+                }
+                out.push(lift(Flags::HOVER));
+                self.state = PenState::Hovering;
+            }
+            TouchAction::HoverExit => {
+                if self.state == PenState::Touching {
+                    out.push(lift(Flags {
+                        in_range: true,
+                        ..Flags::UP
+                    }));
+                }
+                if self.state != PenState::Away {
+                    out.push(lift(Flags::OUT));
+                }
+                self.state = PenState::Away;
+            }
+            TouchAction::Cancel => out.extend(self.cancel()),
+        }
+        if let Some(s) = out.last() {
+            self.last = Some(*s);
+        }
+        out
+    }
+
+    pub fn cancel(&mut self) -> Option<PenSample> {
+        let last = self.last?;
+        let s = match self.state {
+            PenState::Touching => PenSample {
+                flags: Flags {
+                    canceled: true,
+                    ..Flags::UP
+                },
+                pressure: 0.0,
+                ..last
+            },
+            PenState::Hovering => PenSample {
+                flags: Flags::OUT,
+                pressure: 0.0,
+                ..last
+            },
+            PenState::Away => return None,
+        };
+        self.state = PenState::Away;
+        Some(s)
+    }
+
+    /// Re-send a held pen contact so it doesn't time out.
+    pub fn refresh(&self) -> Option<PenSample> {
+        match (self.state, self.last) {
+            (PenState::Touching, Some(s)) => Some(PenSample {
+                flags: Flags::HELD,
+                ..s
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Delivers frames to the OS.
+pub trait Injector {
+    fn touch(&mut self, frame: &[TouchContact]) -> Result<()>;
+    fn pen(&mut self, sample: &PenSample) -> Result<()>;
+}
+
+/// Used when injection is disabled or unsupported: just logs.
+struct LogInjector;
+
+impl Injector for LogInjector {
+    fn touch(&mut self, frame: &[TouchContact]) -> Result<()> {
+        // Keep-alive frames (nothing pressed or lifted) only at trace level.
+        if frame.iter().any(|c| c.flags.down || c.flags.up) {
+            log::debug!("touch frame {frame:?}");
+        } else {
+            log::trace!("touch frame {frame:?}");
+        }
+        Ok(())
+    }
+    fn pen(&mut self, sample: &PenSample) -> Result<()> {
+        log::debug!("pen {sample:?}");
+        Ok(())
+    }
+}
+
+fn make_injector(rect: Option<Rect>, enabled: bool) -> Box<dyn Injector> {
+    if !enabled {
+        log::info!("input from the phone is disabled (--no-input)");
+        return Box::new(LogInjector);
+    }
+    if rect.is_none() {
+        log::info!("this source has no monitor to touch; touches are only logged");
+        return Box::new(LogInjector);
+    }
+    #[cfg(windows)]
+    {
+        match windows::WindowsInjector::new() {
+            Ok(i) => return Box::new(i),
+            Err(e) => log::warn!("touch injection unavailable, only logging touches: {e:#}"),
+        }
+    }
+    #[cfg(not(windows))]
+    log::info!("touch injection is Windows-only so far; touches are only logged");
+    Box::new(LogInjector)
+}
+
+/// Starts the input thread for one session. Dropping the returned sender
+/// releases any contacts still held and stops the thread.
+pub fn spawn(rect: Option<Rect>, enabled: bool) -> Sender<TouchEvent> {
+    let (tx, rx) = mpsc::channel::<TouchEvent>();
+    std::thread::Builder::new()
+        .name("input".into())
+        .spawn(move || {
+            let mut injector = make_injector(rect, enabled);
+            let rect = rect.unwrap_or(Rect {
+                left: 0,
+                top: 0,
+                width: 1,
+                height: 1,
+            });
+            let mut touch = TouchTracker::default();
+            let mut pen = PenTracker::default();
+            let mut errors = ErrorLog::default();
+            loop {
+                match rx.recv_timeout(KEEPALIVE) {
+                    Ok(ev) => {
+                        let point = rect.map(ev.x, ev.y);
+                        match ev.tool {
+                            Tool::Finger => {
+                                if let Some(frame) =
+                                    touch.handle(ev.action, ev.pointer_id, point, ev.pressure)
+                                {
+                                    errors.check(injector.touch(&frame));
+                                }
+                            }
+                            Tool::Pen | Tool::Eraser => {
+                                for s in pen.handle(&ev, point) {
+                                    errors.check(injector.pen(&s));
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(frame) = touch.refresh() {
+                            errors.check(injector.touch(&frame));
+                        }
+                        if let Some(s) = pen.refresh() {
+                            errors.check(injector.pen(&s));
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if let Some(frame) = touch.cancel_all() {
+                            errors.check(injector.touch(&frame));
+                        }
+                        if let Some(s) = pen.cancel() {
+                            errors.check(injector.pen(&s));
+                        }
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("spawning input thread");
+    tx
+}
+
+/// Logs the first injection error and then only a count, so a stuck
+/// condition (e.g. an elevated window in front) doesn't flood the log.
+#[derive(Default)]
+struct ErrorLog {
+    count: u64,
+}
+
+impl ErrorLog {
+    fn check(&mut self, r: Result<()>) {
+        if let Err(e) = r {
+            self.count += 1;
+            if self.count == 1 || self.count.is_power_of_two() {
+                log::warn!(
+                    "input injection failed ({} so far): {e:#}. Windows blocks input into apps running as administrator unless AndroScreen runs as administrator too.",
+                    self.count
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_maps_corners() {
+        let r = Rect {
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(r.map(0.0, 0.0), (-1920, 0));
+        assert_eq!(r.map(1.0, 1.0), (-1, 1079));
+        assert_eq!(r.map(2.0, -1.0), (-1, 0));
+    }
+
+    #[test]
+    fn two_finger_gesture_frames() {
+        let mut t = TouchTracker::default();
+        let f = t.handle(TouchAction::Down, 7, (10, 10), 1.0).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].slot, f[0].flags), (0, Flags::DOWN));
+
+        let f = t.handle(TouchAction::Down, 9, (20, 20), 1.0).unwrap();
+        assert_eq!(f.len(), 2, "every frame carries all contacts");
+        assert_eq!(f[0].flags, Flags::HELD);
+        assert_eq!((f[1].slot, f[1].flags), (1, Flags::DOWN));
+
+        let f = t.handle(TouchAction::Up, 7, (11, 11), 1.0).unwrap();
+        assert_eq!(f[0].flags, Flags::UP);
+        assert_eq!((f[0].x, f[0].y), (11, 11));
+        assert_eq!(f[1].flags, Flags::HELD);
+        assert_eq!(t.active(), 1);
+
+        // Slot 0 is free again and gets reused.
+        let f = t.handle(TouchAction::Down, 3, (5, 5), 1.0).unwrap();
+        assert_eq!(f.iter().find(|c| c.flags == Flags::DOWN).unwrap().slot, 0);
+
+        let f = t.cancel_all().unwrap();
+        assert!(f.iter().all(|c| c.flags.up && c.flags.canceled));
+        assert_eq!(t.active(), 0);
+        assert!(t.refresh().is_none());
+    }
+
+    #[test]
+    fn move_without_down_starts_contact_and_unknown_up_is_ignored() {
+        let mut t = TouchTracker::default();
+        assert_eq!(
+            t.handle(TouchAction::Move, 1, (0, 0), 1.0).unwrap()[0].flags,
+            Flags::DOWN
+        );
+        assert!(t.handle(TouchAction::Up, 42, (0, 0), 1.0).is_none());
+    }
+
+    #[test]
+    fn caps_at_max_contacts() {
+        let mut t = TouchTracker::default();
+        for id in 0..MAX_CONTACTS as u8 {
+            assert!(t.handle(TouchAction::Down, id, (0, 0), 1.0).is_some());
+        }
+        assert!(t.handle(TouchAction::Down, 99, (0, 0), 1.0).is_none());
+    }
+
+    fn pen_ev(action: TouchAction) -> TouchEvent {
+        TouchEvent {
+            action,
+            pointer_id: 0,
+            tool: Tool::Pen,
+            buttons: 0,
+            x: 0.5,
+            y: 0.5,
+            pressure: 0.5,
+        }
+    }
+
+    #[test]
+    fn pen_hover_touch_lift_leave() {
+        let mut p = PenTracker::default();
+        let pt = (100, 100);
+        assert_eq!(
+            p.handle(&pen_ev(TouchAction::HoverMove), pt)[0].flags,
+            Flags::HOVER
+        );
+        let s = p.handle(&pen_ev(TouchAction::Down), pt);
+        assert_eq!((s[0].flags, s[0].pressure), (Flags::DOWN, 0.5));
+        assert_eq!(p.refresh().unwrap().flags, Flags::HELD);
+        let s = p.handle(&pen_ev(TouchAction::Up), pt);
+        assert!(s[0].flags.up && s[0].flags.in_range);
+        assert!(p.refresh().is_none());
+        let s = p.handle(&pen_ev(TouchAction::HoverExit), pt);
+        assert_eq!(s[0].flags, Flags::OUT);
+        assert!(p.cancel().is_none());
+    }
+
+    #[test]
+    fn pen_hover_exit_while_touching_lifts_first() {
+        let mut p = PenTracker::default();
+        p.handle(&pen_ev(TouchAction::Down), (0, 0));
+        let s = p.handle(&pen_ev(TouchAction::HoverExit), (0, 0));
+        assert_eq!(s.len(), 2);
+        assert!(s[0].flags.up);
+        assert_eq!(s[1].flags, Flags::OUT);
+    }
+
+    #[test]
+    fn eraser_and_barrel_are_reported() {
+        let mut p = PenTracker::default();
+        let ev = TouchEvent {
+            tool: Tool::Eraser,
+            buttons: TouchEvent::BUTTON_BARREL,
+            ..pen_ev(TouchAction::Down)
+        };
+        let s = p.handle(&ev, (0, 0));
+        assert!(s[0].eraser && s[0].barrel);
+    }
+}

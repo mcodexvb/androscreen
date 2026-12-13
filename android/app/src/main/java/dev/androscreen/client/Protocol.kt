@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
  * [type u8][length u32 BE][payload], all numbers big-endian.
  */
 object Protocol {
-    const val VERSION = 1
+    const val VERSION = 2
     const val DEFAULT_PORT = 27183
     const val MAX_PAYLOAD = 16 * 1024 * 1024
 
@@ -29,6 +29,14 @@ object Protocol {
     const val TOUCH_MOVE = 1
     const val TOUCH_UP = 2
     const val TOUCH_CANCEL = 3
+    const val TOUCH_HOVER_MOVE = 4
+    const val TOUCH_HOVER_EXIT = 5
+
+    const val TOOL_FINGER = 0
+    const val TOOL_PEN = 1
+    const val TOOL_ERASER = 2
+
+    const val BUTTON_BARREL = 0b01
 
     class Frame(val type: Int, val payload: ByteArray)
 
@@ -62,10 +70,14 @@ object Protocol {
         return VideoPacket(flags, pts, payload, 9)
     }
 
-    fun touch(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float): ByteArray =
-        ByteBuffer.allocate(14)
+    fun touch(
+        action: Int, pointerId: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float,
+    ): ByteArray =
+        ByteBuffer.allocate(16)
             .put(action.toByte())
             .put(pointerId.toByte())
+            .put(tool.toByte())
+            .put(buttons.toByte())
             .putFloat(x)
             .putFloat(y)
             .putFloat(pressure)

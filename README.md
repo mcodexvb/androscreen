@@ -8,8 +8,8 @@ PC by touching the phone. Windows first, Linux later.
 
 | Milestone | What works | State |
 |---|---|---|
-| 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | **this release** |
-| 2. Touch back | Phone touches become real Windows multi-touch / pen input | next |
+| 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | done |
+| 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | **this release** |
 | 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | planned |
 | 4. Wi-Fi polish | Discovery, pairing PIN, encryption | planned |
 | 5. Several phones | Third screen and beyond | planned |
@@ -50,7 +50,18 @@ only do this on a network you trust.
 --bitrate-kbps 12000  video bitrate (default 8000)
 --max-size 1280       cap the longer side of the video
 --source test-pattern stream a moving test image instead of the screen
+--no-input            view only: ignore touches from the phone
 ```
+
+## Touch and pen
+
+Fingers become Windows multi-touch (up to 10 fingers, so pinch-zoom, two-finger
+scroll and edge swipes work like on a touchscreen laptop). An active stylus such
+as the S Pen becomes a Windows pen, with pressure, hover, the side button
+(right-click in most apps) and the eraser end.
+
+Windows does not let a normal app send input into windows running as
+administrator. To control those, run `androscreen` as administrator too.
 
 ## Building
 
@@ -71,11 +82,11 @@ cd android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Known limitations (milestone 1)
+## Known limitations
 
 - The mouse cursor is not drawn into the video.
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
   encoding (NVENC / Quick Sync / AMF via Media Foundation) is planned.
-- Touches are received and logged on the PC but not yet injected (milestone 2).
+- Touch and pen injection are Windows-only; on Linux they are logged.
 - Rotated (portrait) monitors are streamed unrotated.
 - One phone at a time.

@@ -1,6 +1,7 @@
 //! Screen capture sources.
 
 use crate::convert::BgraFrame;
+use crate::input::Rect;
 use crate::{Args, SourceKind};
 use anyhow::Result;
 use std::time::Duration;
@@ -16,6 +17,12 @@ pub trait FrameSource {
     /// Waits up to `timeout` for a new frame. `Ok(None)` means nothing changed
     /// on screen in that time.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<BgraFrame<'_>>>;
+
+    /// Where the captured monitor sits on the desktop, for mapping touches.
+    /// `None` for sources that aren't a real monitor.
+    fn desktop_rect(&self) -> Option<Rect> {
+        None
+    }
 }
 
 pub fn open(args: &Args) -> Result<Box<dyn FrameSource>> {

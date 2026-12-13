@@ -70,6 +70,7 @@ class MainActivity : Activity(), StreamClient.Listener {
             }
         })
         surfaceView.setOnTouchListener { v, e -> onSurfaceTouch(v, e) }
+        surfaceView.setOnHoverListener { v, e -> onSurfaceHover(v, e) }
         root.addView(surfaceView, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
 
         stats = TextView(this).apply {
@@ -214,18 +215,45 @@ class MainActivity : Activity(), StreamClient.Listener {
 
     private fun onSurfaceTouch(v: View, e: MotionEvent): Boolean {
         val c = client ?: return false
-        fun send(action: Int, i: Int) {
-            val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
-            val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
-            c.sendTouch(action, e.getPointerId(i) and 0xff, x, y, e.getPressure(i).coerceIn(0f, 1f))
-        }
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(Protocol.TOUCH_DOWN, e.actionIndex)
-            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) send(Protocol.TOUCH_MOVE, i)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(Protocol.TOUCH_UP, e.actionIndex)
-            MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) send(Protocol.TOUCH_CANCEL, i)
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_DOWN)
+            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_MOVE)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_UP)
+            MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_CANCEL)
         }
         return true
+    }
+
+    /** Pen hovering above the screen (S Pen and other active styluses). */
+    private fun onSurfaceHover(v: View, e: MotionEvent): Boolean {
+        val c = client ?: return false
+        if (!isPen(e, 0)) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_MOVE)
+            MotionEvent.ACTION_HOVER_EXIT -> sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_EXIT)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun isPen(e: MotionEvent, i: Int): Boolean {
+        val t = e.getToolType(i)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun sendPointer(c: StreamClient, v: View, e: MotionEvent, i: Int, action: Int) {
+        val tool = when (e.getToolType(i)) {
+            MotionEvent.TOOL_TYPE_STYLUS -> Protocol.TOOL_PEN
+            MotionEvent.TOOL_TYPE_ERASER -> Protocol.TOOL_ERASER
+            else -> Protocol.TOOL_FINGER
+        }
+        val buttons = if ((e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) Protocol.BUTTON_BARREL else 0
+        val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
+        val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
+        c.sendTouch(action, e.getPointerId(i) and 0xff, tool, buttons, x, y, e.getPressure(i).coerceIn(0f, 1f))
     }
 
     private fun enterImmersive() {

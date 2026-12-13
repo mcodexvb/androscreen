@@ -3,10 +3,12 @@
 use crate::capture;
 use crate::convert::{bgra_to_i420, fit_size};
 use crate::encoder::H264Encoder;
+use crate::input;
 use crate::Args;
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
-    read_message, write_message, Hello, Message, StreamConfig, VideoPacket, PROTOCOL_VERSION,
+    read_message, write_message, Hello, Message, StreamConfig, TouchEvent, VideoPacket,
+    PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use std::io::{BufReader, BufWriter, Write};
@@ -100,10 +102,11 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
+    let touches = input::spawn(source.desktop_rect(), !args.no_input);
     let reader_thread = {
         let closed = closed.clone();
         std::thread::spawn(move || {
-            read_loop(reader, tx);
+            read_loop(reader, tx, touches);
             closed.store(true, Ordering::SeqCst);
         })
     };
@@ -132,7 +135,11 @@ fn check_hello(h: &Hello) -> Result<()> {
     Ok(())
 }
 
-fn read_loop(mut reader: BufReader<TcpStream>, tx: mpsc::Sender<Incoming>) {
+fn read_loop(
+    mut reader: BufReader<TcpStream>,
+    tx: mpsc::Sender<Incoming>,
+    touches: mpsc::Sender<TouchEvent>,
+) {
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
@@ -146,14 +153,9 @@ fn read_loop(mut reader: BufReader<TcpStream>, tx: mpsc::Sender<Incoming>) {
             Message::Ping(t) => Incoming::Ping(t),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
             Message::Touch(t) => {
-                // Milestone 2 turns these into real Windows touch input.
-                log::debug!(
-                    "touch {:?} id={} ({:.3}, {:.3})",
-                    t.action,
-                    t.pointer_id,
-                    t.x,
-                    t.y
-                );
+                if touches.send(t).is_err() {
+                    return;
+                }
                 continue;
             }
             Message::Pong(_) => continue,
