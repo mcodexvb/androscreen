@@ -38,6 +38,8 @@ object Protocol {
     const val FILE_DATA: Int = 0x74
     const val FILE_END: Int = 0x75
     const val FILE_CHUNK = 128 * 1024
+    const val DISPLAYS: Int = 0x77
+    const val SELECT_DISPLAY: Int = 0x78
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

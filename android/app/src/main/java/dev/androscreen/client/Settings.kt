@@ -38,6 +38,7 @@ class Settings(context: Context) {
         RIGHT_CLICK("Right-click"),
         UNDO("Undo (Ctrl+Z)"),
         MIDDLE_CLICK("Middle-click"),
+        DRAW("Draw over the screen (on/off)"),
         NOTHING("Nothing"),
     }
 

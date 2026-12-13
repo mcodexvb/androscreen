@@ -137,6 +137,14 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
   files puts files in Downloads\AndroScreen on the PC. To send from the PC,
   drop files on the AndroScreen window or use "Send files to the phone" on its
   Display tab; they land in Downloads/AndroScreen on the tablet.
+- **Draw** (quick menu, or the pen's side button if you choose that): draw over
+  the PC's picture with the S Pen; pressure sets the width, the side button or
+  eraser end erases strokes, and Save to PC stores picture plus drawing as a
+  PNG on the PC. The drawing stays on the tablet; the PC is not changed.
+- **Write**: a box where S Pen handwriting turns into text (Samsung's
+  handwriting-to-text works there); Type on PC sends it.
+- **Switch screen** (mirror mode with several monitors): pick which PC monitor
+  the tablet shows.
 - **Keyboard** types on the PC, including Backspace, Enter, Tab and arrows. A
   keyboard attached to the tablet works too.
 - **Minimize** shrinks the PC's screen to a floating window (picture-in-picture),

@@ -48,6 +48,8 @@ class StreamClient(
         fun onNotice(text: String) {}
         /** A file from the PC was saved in Downloads/AndroScreen. */
         fun onFileReceived(name: String) {}
+        /** Mirror mode: the PC's monitors, and which one is shown. */
+        fun onDisplays(names: List<String>, current: Int) {}
         /** A file finished sending (or failed, with [error]). */
         fun onFileSent(name: String, error: String?) {}
     }
@@ -106,13 +108,16 @@ class StreamClient(
         if (text.isNotEmpty() && text.length <= 1_000_000) send(Protocol.CLIPBOARD, text.toByteArray(Charsets.UTF_8))
     }
 
+    fun selectDisplay(index: Int) = send(Protocol.SELECT_DISPLAY, byteArrayOf(index.toByte()))
+
     fun requestScreenshot() = send(Protocol.SCREENSHOT, ByteArray(0))
 
     /** Sends a file the user picked, on a background thread. */
-    fun sendFile(uri: android.net.Uri) {
+    fun sendFile(uri: android.net.Uri, nameOverride: String? = null) {
         val id = synchronized(this) { ++nextFileId }
         Thread({
-            val (name, knownSize) = try { describe(context, uri) } catch (e: Exception) { "file" to -1L }
+            val (described, knownSize) = try { describe(context, uri) } catch (e: Exception) { "file" to -1L }
+            val name = nameOverride ?: described
             try {
                 val cr = context.contentResolver
                 // The PC needs the exact size up front.
@@ -227,6 +232,11 @@ class StreamClient(
                     Protocol.STREAM_CONFIG -> streamConfig(frame.payload)
                     Protocol.ERROR -> throw HostClosedException(String(frame.payload, Charsets.UTF_8))
                     Protocol.CLIPBOARD -> listener.onClipboard(String(frame.payload, Charsets.UTF_8))
+                    Protocol.DISPLAYS -> {
+                        val o = JSONObject(String(frame.payload, Charsets.UTF_8))
+                        val arr = o.getJSONArray("names")
+                        listener.onDisplays(List(arr.length()) { arr.getString(it) }, o.optInt("current", 0))
+                    }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
                     Protocol.FILE_OFFER -> incoming.offer(frame.payload)
                     Protocol.FILE_DATA -> incoming.data(frame.payload)

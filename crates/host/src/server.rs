@@ -94,6 +94,7 @@ enum Incoming {
     KeyframeRequest,
     Pause(bool),
     Screenshot,
+    SelectDisplay(usize),
     /// Tell the phone something (a file arrived, a screenshot was saved).
     Notice(String),
 }
@@ -219,14 +220,31 @@ fn serve(
         })
     };
     ctl.streaming.store(true, Ordering::SeqCst);
+    let can_switch = virtual_monitor.is_none() && args.source == crate::SourceKind::Screen;
+    if can_switch {
+        if let Ok(names) = capture::list_displays() {
+            if names.len() > 1 {
+                write_message(
+                    &mut writer,
+                    &Message::Displays(androscreen_protocol::Displays {
+                        names,
+                        current: args.display as u32,
+                    }),
+                )?;
+                writer.flush()?;
+            }
+        }
+    }
     let mut extras = Extras {
+        can_switch,
+        display: args.display,
         notices,
         clipboard,
         files: share::FileSender::default(),
     };
 
     let result = stream_loop(
-        &mut *source,
+        &mut source,
         &mut encoder,
         &mut writer,
         &rx,
@@ -381,6 +399,9 @@ fn check_hello(h: &Hello) -> Result<()> {
 /// What the stream loop needs besides the video: notices to pass on, the
 /// clipboard, and files on their way to the phone.
 struct Extras {
+    /// Mirror mode: the phone may switch monitors.
+    can_switch: bool,
+    display: usize,
     notices: mpsc::Sender<Incoming>,
     clipboard: share::SharedClipboard,
     files: share::FileSender,
@@ -443,6 +464,7 @@ fn read_loop(
                 continue;
             }
             Message::Screenshot => Incoming::Screenshot,
+            Message::SelectDisplay(i) => Incoming::SelectDisplay(i as usize),
             Message::FileOffer(o) => {
                 let name = o.name.clone();
                 match files.offer(o) {
@@ -478,7 +500,7 @@ fn read_loop(
 
 #[allow(clippy::too_many_arguments)]
 fn stream_loop<W: Write>(
-    source: &mut dyn capture::FrameSource,
+    source: &mut Box<dyn capture::FrameSource>,
     encoder: &mut H264Encoder,
     writer: &mut W,
     rx: &mpsc::Receiver<Incoming>,
@@ -541,6 +563,27 @@ fn stream_loop<W: Write>(
                         )?,
                     }
                 }
+                Incoming::SelectDisplay(i) if extras.can_switch && i != extras.display => {
+                    let mut a = args.clone();
+                    a.display = i;
+                    match capture::open(&a, None) {
+                        Ok(s) => {
+                            log::info!("the phone switched to monitor {}", i + 1);
+                            *source = s;
+                            extras.display = i;
+                            encoder.force_keyframe();
+                            last_sent = Instant::now() - IDLE_REFRESH;
+                        }
+                        Err(e) => {
+                            write_message(
+                                writer,
+                                &Message::Notice(format!("Could not show that monitor: {e:#}")),
+                            )?;
+                            answered = true;
+                        }
+                    }
+                }
+                Incoming::SelectDisplay(_) => {}
                 Incoming::Pause(p) => {
                     if p != paused {
                         log::info!(

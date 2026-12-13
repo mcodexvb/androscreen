@@ -83,6 +83,7 @@ object Session {
 
     private fun start() {
         val (host, port, info) = target ?: return
+        displays = emptyList()
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
         client = StreamClient(app, host, port, info, paired, Bound(generation)).also { it.start() }
@@ -136,6 +137,16 @@ object Session {
             main.post { if (current()) toast(text) }
         }
 
+        override fun onDisplays(names: List<String>, current: Int) {
+            main.post {
+                if (current()) {
+                    displays = names
+                    currentDisplay = current
+                    ui?.onStateChanged()
+                }
+            }
+        }
+
         override fun onFileReceived(name: String) {
             main.post { toast("Received $name (in Downloads/AndroScreen)") }
         }
@@ -143,6 +154,17 @@ object Session {
         override fun onFileSent(name: String, error: String?) {
             main.post { if (error != null) toast("Could not send $name: $error") }
         }
+    }
+
+    /** Mirror mode: the PC's monitors (empty if there's only one, or in second-screen mode). */
+    var displays: List<String> = emptyList()
+        private set
+    var currentDisplay = 0
+        private set
+
+    fun selectDisplay(i: Int) {
+        currentDisplay = i
+        client?.selectDisplay(i)
     }
 
     /** The text both clipboards had last, so a change isn't sent back where it came from. */

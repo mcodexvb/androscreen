@@ -59,6 +59,11 @@ class MainActivity : Activity(), Session.Ui {
     private lateinit var banner: LinearLayout
     private lateinit var bannerText: TextView
     private lateinit var menu: QuickMenu
+    private lateinit var drawLayer: DrawingLayer
+    private lateinit var drawBar: LinearLayout
+    private lateinit var writePanel: LinearLayout
+    private lateinit var writeField: EditText
+    private var drawing = false
     /** View-only: touches and the pen don't reach the PC. */
     private var locked = false
     private var penWasPressed = false
@@ -231,6 +236,8 @@ class MainActivity : Activity(), Session.Ui {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
 
         buildBanner()
+        buildDrawing()
+        buildWritePanel()
         menu = QuickMenu(this, root, getSharedPreferences("androscreen", MODE_PRIVATE))
         menu.setSections(menuSections())
         buildPanel()
@@ -266,6 +273,8 @@ class MainActivity : Activity(), Session.Ui {
                     setInputMode(Settings.InputMode.TOUCH)
                 },
                 QuickMenu.Item("Keyboard", { keyboard.isShowing }) { menu.close(); keyboard.toggle() },
+                QuickMenu.Item("Draw", { drawing }) { menu.close(); setDrawing(!drawing) },
+                QuickMenu.Item("Write", { writePanel.visibility == View.VISIBLE }) { menu.close(); toggleWrite() },
                 QuickMenu.Item("Lock touch", { locked }) {
                     locked = !locked
                     gestures.cancel()
@@ -297,13 +306,150 @@ class MainActivity : Activity(), Session.Ui {
                     Session.client?.requestScreenshot()
                 },
                 QuickMenu.Item("Send files") { menu.close(); pickFiles() },
-            )),
+            ) + (if (Session.displays.size > 1) listOf(
+                QuickMenu.Item("Switch screen") { menu.close(); chooseDisplay() }) else emptyList())),
             QuickMenu.Section("Session", listOf(
                 QuickMenu.Item("Minimize") { menu.close(); minimize() },
                 QuickMenu.Item("Settings") { menu.close(); showSettings() },
                 QuickMenu.Item("Disconnect") { menu.close(); confirmDisconnect() },
             )),
         )
+    }
+
+    private fun buildDrawing() {
+        drawLayer = DrawingLayer(this).apply { visibility = View.GONE }
+        root.addView(drawLayer, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
+        drawBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.argb(235, 17, 24, 39), 16f)
+            setPadding(px(8f), px(8f), px(8f), px(8f))
+            visibility = View.GONE
+        }
+        val colors = listOf(Color.rgb(239, 68, 68), Color.rgb(250, 204, 21), Color.rgb(34, 197, 94),
+            Color.rgb(59, 130, 246), Color.WHITE, Color.BLACK)
+        val swatches = mutableListOf<View>()
+        fun mark() = swatches.forEachIndexed { i, v ->
+            v.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colors[i])
+                setStroke(px(if (colors[i] == drawLayer.color) 3f else 1f), Color.WHITE)
+            }
+        }
+        for (c in colors) {
+            val v = View(this)
+            v.setOnClickListener { drawLayer.color = c; mark() }
+            swatches += v
+            drawBar.addView(v, LinearLayout.LayoutParams(px(32f), px(32f)).apply { marginEnd = px(8f) })
+        }
+        mark()
+        fun add(label: String, color: Int = SURFACE_2, f: () -> Unit) = drawBar.addView(button(label, color, f),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginStart = px(4f) })
+        add("Undo") { drawLayer.undo() }
+        add("Clear") { drawLayer.clear() }
+        add("Save to PC", ACCENT) { saveDrawing() }
+        add("Done") { setDrawing(false) }
+        root.addView(drawBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = px(16f) })
+    }
+
+    private fun setDrawing(on: Boolean) {
+        drawing = on
+        if (on) gestures.cancel()
+        drawLayer.visibility = if (on) View.VISIBLE else View.GONE
+        drawBar.visibility = if (on && !inPip) View.VISIBLE else View.GONE
+        if (!on) drawLayer.clear()
+        menu.refresh()
+        updateStats()
+    }
+
+    /** Combines the PC's picture with the drawing and sends it to the PC as a PNG. */
+    private fun saveDrawing() {
+        val c = Session.client ?: return
+        val w = surfaceView.width
+        val h = surfaceView.height
+        if (w <= 0 || h <= 0) return
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        android.view.PixelCopy.request(surfaceView, bmp, { result ->
+            if (result != android.view.PixelCopy.SUCCESS) {
+                Session.toast("Could not capture the picture")
+                return@request
+            }
+            drawLayer.drawOnto(bmp)
+            Thread {
+                try {
+                    val f = java.io.File(cacheDir, "drawing.png")
+                    java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                    val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HHmmss", java.util.Locale.US).format(java.util.Date())
+                    c.sendFile(android.net.Uri.fromFile(f), "Drawing $stamp.png")
+                } catch (e: Exception) {
+                    runOnUiThread { Session.toast("Could not save the drawing: ${e.message}") }
+                }
+            }.start()
+        }, handler)
+    }
+
+    private fun buildWritePanel() {
+        writePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.argb(240, 17, 24, 39), 16f)
+            setPadding(px(12f), px(12f), px(12f), px(12f))
+            visibility = View.GONE
+        }
+        writePanel.addView(label("Write with the S Pen (or type). Your handwriting turns into text here; then send it.", 13f))
+        writeField = EditText(this).apply {
+            hint = "Write here"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 20f
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            background = rounded(Color.rgb(31, 41, 55), 10f)
+            setPadding(px(12f), px(10f), px(12f), px(10f))
+        }
+        writePanel.addView(writeField, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(140f)).apply {
+            topMargin = px(8f)
+        })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        fun add(label: String, color: Int = SURFACE_2, f: () -> Unit) = row.addView(button(label, color, f),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(42f)).apply { marginStart = px(8f) })
+        add("Close") { toggleWrite() }
+        add("Clear") { writeField.setText("") }
+        add("Enter") { Session.client?.sendKey(Protocol.KEY_ENTER) }
+        add("Type on PC", ACCENT) {
+            val t = writeField.text.toString()
+            if (t.isNotEmpty()) {
+                Session.client?.sendText(t)
+                writeField.setText("")
+            }
+        }
+        writePanel.addView(row, spaced(top = 8f))
+        root.addView(writePanel, FrameLayout.LayoutParams(px(560f).coerceAtMost(resources.displayMetrics.widthPixels),
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = px(16f) })
+    }
+
+    private fun toggleWrite() {
+        val show = writePanel.visibility != View.VISIBLE
+        writePanel.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) writeField.requestFocus() else {
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(writeField.windowToken, 0)
+        }
+        menu.refresh()
+    }
+
+    private fun chooseDisplay() {
+        val names = Session.displays
+        if (names.size < 2) return
+        AlertDialog.Builder(this)
+            .setTitle("Show which PC screen?")
+            .setSingleChoiceItems(names.toTypedArray(), Session.currentDisplay) { d, i ->
+                Session.selectDisplay(i)
+                d.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun buildPanel() {
@@ -383,6 +529,10 @@ class MainActivity : Activity(), Session.Ui {
         panelScroll.visibility = if (live) View.GONE else View.VISIBLE
         surfaceView.visibility = if (live) View.VISIBLE else View.GONE
         menu.visible = live && !inPip
+        menu.setSections(menuSections())
+        if (!live && drawing) setDrawing(false)
+        drawBar.visibility = if (drawing && live && !inPip) View.VISIBLE else View.GONE
+        if ((!live || inPip) && writePanel.visibility == View.VISIBLE) toggleWrite()
         stats.visibility = if (live && !inPip && settings.showStats) View.VISIBLE else View.GONE
         banner.visibility = if (s == Session.State.RECONNECTING && !inPip) View.VISIBLE else View.GONE
         bannerText.text = "${Session.message}. Reconnecting" +
@@ -429,7 +579,11 @@ class MainActivity : Activity(), Session.Ui {
         val parts = mutableListOf<String>()
         if (Session.videoWidth > 0) parts += "${Session.videoWidth}×${Session.videoHeight}"
         if (lastRtt >= 0) parts += "$lastRtt ms"
-        parts += if (locked) "Touch locked" else inputMode.label
+        parts += when {
+            drawing -> "Drawing"
+            locked -> "Touch locked"
+            else -> inputMode.label
+        }
         stats.text = parts.joinToString("  ·  ")
     }
 
@@ -681,6 +835,8 @@ class MainActivity : Activity(), Session.Ui {
         when {
             keyboard.isShowing -> keyboard.hide()
             menu.isOpen -> menu.close()
+            drawing -> setDrawing(false)
+            writePanel.visibility == View.VISIBLE -> toggleWrite()
             live -> confirmDisconnect()
             else -> finish()
         }
@@ -700,7 +856,8 @@ class MainActivity : Activity(), Session.Ui {
 
     /** A hardware keyboard on the tablet types on the PC. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (Session.state == Session.State.STREAMING && !inPip && keyboard.forwardKey(event)) return true
+        val typingHere = writePanel.visibility == View.VISIBLE && writeField.hasFocus()
+        if (Session.state == Session.State.STREAMING && !inPip && !typingHere && keyboard.forwardKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -727,6 +884,7 @@ class MainActivity : Activity(), Session.Ui {
         lp.height = h
         lp.gravity = Gravity.CENTER
         surfaceView.layoutParams = lp
+        drawLayer.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
         gestures.setSize(w, h)
     }
 
@@ -780,6 +938,7 @@ class MainActivity : Activity(), Session.Ui {
                 c.sendMouse(Protocol.MOUSE_BUTTON_DOWN, Protocol.MOUSE_MIDDLE, 0f, 0f, 0f)
                 c.sendMouse(Protocol.MOUSE_BUTTON_UP, Protocol.MOUSE_MIDDLE, 0f, 0f, 0f)
             }
+            Settings.PenHoverButton.DRAW -> setDrawing(!drawing)
             Settings.PenHoverButton.NOTHING -> return
         }
         surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)

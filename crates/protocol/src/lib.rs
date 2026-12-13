@@ -97,6 +97,10 @@ pub mod msg_type {
     pub const FILE_DATA: u8 = 0x74;
     /// Both ways: id u32 BE, then 1 byte: 1 = complete, 0 = cancelled.
     pub const FILE_END: u8 = 0x75;
+    /// Host -> client, JSON [`super::Displays`]: the PC's monitors, in mirror mode.
+    pub const DISPLAYS: u8 = 0x77;
+    /// Client -> host, 1 byte: mirror this monitor instead (index into DISPLAYS).
+    pub const SELECT_DISPLAY: u8 = 0x78;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -515,6 +519,13 @@ impl KeyCombo {
 /// Largest file chunk either side sends in one FILE_DATA message.
 pub const FILE_CHUNK: usize = 128 * 1024;
 
+/// The PC's monitors the phone can switch between.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Displays {
+    pub names: Vec<String>,
+    pub current: u32,
+}
+
 /// Announces a file the sender is about to send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -556,6 +567,8 @@ pub enum Message {
         id: u32,
         complete: bool,
     },
+    Displays(Displays),
+    SelectDisplay(u8),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -589,6 +602,8 @@ impl Message {
             Message::Key(k) => (KEY, vec![*k as u8]),
             Message::KeyCombo(c) => (KEY_COMBO, c.encode()),
             Message::Clipboard(t) => (CLIPBOARD, t.as_bytes().to_vec()),
+            Message::Displays(d) => (DISPLAYS, serde_json::to_vec(d).map_err(io::Error::other)?),
+            Message::SelectDisplay(i) => (SELECT_DISPLAY, vec![*i]),
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -644,6 +659,8 @@ impl Message {
                 Ok(c) => Message::KeyCombo(c),
                 Err(_) => Message::Unknown(KEY_COMBO),
             },
+            DISPLAYS => Message::Displays(serde_json::from_slice(payload).map_err(json_err)?),
+            SELECT_DISPLAY => Message::SelectDisplay(payload.first().copied().unwrap_or(0)),
             CLIPBOARD => Message::Clipboard(String::from_utf8_lossy(payload).into_owned()),
             SCREENSHOT => Message::Screenshot,
             NOTICE => Message::Notice(String::from_utf8_lossy(payload).into_owned()),
@@ -765,6 +782,11 @@ mod tests {
         roundtrip(Message::VideoPause(true));
         roundtrip(Message::Clipboard("copied".into()));
         roundtrip(Message::Screenshot);
+        roundtrip(Message::Displays(Displays {
+            names: vec!["1: 1920x1080".into(), "2: 2560x1440".into()],
+            current: 1,
+        }));
+        roundtrip(Message::SelectDisplay(1));
         roundtrip(Message::Notice("saved".into()));
         roundtrip(Message::FileOffer(FileOffer {
             id: 7,
