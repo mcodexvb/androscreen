@@ -5,12 +5,16 @@
 //! touch and pen input on that monitor.
 
 mod adb;
+mod approve;
 mod capture;
 mod convert;
+mod discovery;
 mod encoder;
 mod extend;
+mod identity;
 mod input;
 mod server;
+mod tls;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -31,9 +35,9 @@ pub enum SourceKind {
     about = "Use an Android phone as a screen for this PC"
 )]
 pub struct Args {
-    /// Address to listen on. Keep 127.0.0.1 for USB (adb reverse); use 0.0.0.0
-    /// to let a phone on the same Wi-Fi connect directly.
-    #[arg(long, default_value = "127.0.0.1")]
+    /// Address to listen on. 0.0.0.0 accepts phones over Wi-Fi and USB;
+    /// 127.0.0.1 accepts only USB (adb reverse).
+    #[arg(long, default_value = "0.0.0.0")]
     pub bind: IpAddr,
 
     /// TCP port to listen on.
@@ -81,6 +85,18 @@ pub struct Args {
     #[arg(long)]
     pub no_input: bool,
 
+    /// Don't answer LAN discovery broadcasts (phones must type the address).
+    #[arg(long)]
+    pub no_discovery: bool,
+
+    /// List paired phones and exit.
+    #[arg(long)]
+    pub list_paired: bool,
+
+    /// Unpair all phones and exit. They will need to pair again.
+    #[arg(long)]
+    pub forget_paired: bool,
+
     /// Path to adb, if it is not on PATH.
     #[arg(long, default_value = "adb")]
     pub adb_path: String,
@@ -105,9 +121,30 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let dir = identity::config_dir()?;
+    let paired = identity::PairedDevices::load(&dir)?;
+    if args.list_paired {
+        for d in paired.list() {
+            println!("{}", d.name);
+        }
+        return Ok(());
+    }
+    if args.forget_paired {
+        println!("Unpaired {} phone(s).", paired.clear()?);
+        return Ok(());
+    }
+    let identity = identity::Identity::load_or_create(&dir)?;
+    let tls = tls::server_config(&identity)?;
+
     if args.adb {
         adb::reverse(&args.adb_path, args.port)?;
     }
 
-    server::run(&args)
+    let host = server::Host {
+        identity,
+        paired,
+        tls,
+        approver: std::sync::Arc::new(approve::ConsoleApprover::new()),
+    };
+    server::run(&args, host)
 }

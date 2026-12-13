@@ -1,18 +1,20 @@
 //! Accepts one phone at a time and streams video to it.
 
+use crate::approve::Approver;
 use crate::capture;
 use crate::convert::{bgra_to_i420, fit_size};
 use crate::encoder::H264Encoder;
 use crate::extend::VirtualMonitor;
+use crate::identity::{Identity, PairedDevices};
 use crate::input;
-use crate::Args;
+use crate::{discovery, tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
-    read_message, write_message, Hello, Message, StreamConfig, TouchEvent, VideoPacket,
-    PROTOCOL_VERSION,
+    pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, TouchEvent,
+    VideoPacket, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -23,10 +25,31 @@ use std::time::{Duration, Instant};
 /// still screen from a dead connection.
 const IDLE_REFRESH: Duration = Duration::from_secs(1);
 
-pub fn run(args: &Args) -> Result<()> {
+/// Long-lived state shared by all sessions.
+pub struct Host {
+    pub identity: Identity,
+    pub paired: PairedDevices,
+    pub tls: Arc<rustls::ServerConfig>,
+    pub approver: Arc<dyn Approver>,
+}
+
+pub fn run(args: &Args, host: Host) -> Result<()> {
     let listener = TcpListener::bind((args.bind, args.port))
         .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
-    log::info!("waiting for the phone on {}:{}", args.bind, args.port);
+    if !args.no_discovery && !args.bind.is_loopback() {
+        discovery::spawn(
+            host.identity.name.clone(),
+            args.port,
+            host.identity.fingerprint_hex(),
+        );
+    }
+    log::info!(
+        "\"{}\" waiting for a phone on {}:{} (certificate {})",
+        host.identity.name,
+        args.bind,
+        args.port,
+        &host.identity.fingerprint_hex()[..16]
+    );
     if args.extend && !args.keep_display {
         crate::extend::tidy();
     }
@@ -42,8 +65,8 @@ pub fn run(args: &Args) -> Result<()> {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
-        log::info!("phone connected from {peer}");
-        match serve(stream, args) {
+        log::info!("connection from {peer}");
+        match serve(stream, args, &host) {
             Ok(()) => log::info!("phone {peer} disconnected"),
             Err(e) => log::error!("session with {peer} ended: {e:#}"),
         }
@@ -58,24 +81,30 @@ enum Incoming {
     KeyframeRequest,
 }
 
-fn serve(stream: TcpStream, args: &Args) -> Result<()> {
+fn serve(stream: TcpStream, args: &Args, host: &Host) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let sock = stream.try_clone()?;
+    let (conn, tls_sock) = tls::accept(host.tls.clone(), stream)?;
+    let (tls_reader, tls_writer) = tls::split(conn, tls_sock)?;
+    let mut reader = BufReader::new(tls_reader);
+    let mut writer = BufWriter::new(tls_writer);
+
     let hello = match read_message(&mut reader)? {
         Some(Message::Hello(h)) => h,
         Some(other) => bail!("expected Hello, got {other:?}"),
         None => return Ok(()),
     };
     check_hello(&hello)?;
+    sock.set_read_timeout(Some(PAIRING_TIMEOUT))?;
+    let device = authorize(&hello, &mut reader, &mut writer, host)?;
     log::info!(
-        "device: {} ({}x{} @ {} dpi)",
-        hello.device_name,
+        "device: {device} ({}x{} @ {} dpi)",
         hello.screen_width,
         hello.screen_height,
         hello.density_dpi
     );
-    stream.set_read_timeout(None)?;
+    sock.set_read_timeout(None)?;
 
     // In extend mode the virtual monitor lives as long as this session.
     let virtual_monitor = if args.extend && args.source == crate::SourceKind::Screen {
@@ -106,7 +135,6 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
         args.bitrate_kbps
     );
 
-    let mut writer = BufWriter::new(stream.try_clone()?);
     write_message(
         &mut writer,
         &Message::StreamConfig(StreamConfig {
@@ -140,12 +168,111 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
         args.fps,
         &touch_area,
     );
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    if let Ok(mut w) = writer.into_inner() {
+        w.close();
+    }
+    let _ = sock.shutdown(std::net::Shutdown::Both);
     let _ = reader_thread.join();
     // Stop capturing before the virtual monitor goes away.
     drop(source);
     drop(virtual_monitor);
     result
+}
+
+/// How long each side has to answer during pairing.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Lets a paired phone in, or runs pairing (see `androscreen_protocol::pairing`).
+/// Returns the device name.
+fn authorize<R: Read, W: Write>(
+    hello: &Hello,
+    reader: &mut R,
+    writer: &mut W,
+    host: &Host,
+) -> Result<String> {
+    if let Some(name) = hello.token.as_deref().and_then(|t| host.paired.check(t)) {
+        if !hello.pair {
+            return Ok(name);
+        }
+    }
+    log::info!(
+        "\"{}\" is not paired yet; starting pairing",
+        hello.device_name
+    );
+
+    let mut host_nonce = [0u8; 32];
+    getrandom::fill(&mut host_nonce).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    write_message(
+        writer,
+        &Message::PairCommit(pairing::commitment(&host_nonce)),
+    )?;
+    writer.flush()?;
+    let phone_nonce = match read_message(reader)? {
+        Some(Message::PairNonce(n)) => n,
+        other => bail!("pairing: expected the phone's nonce, got {other:?}"),
+    };
+    write_message(writer, &Message::PairReveal(host_nonce))?;
+    writer.flush()?;
+    let code = pairing::format_code(pairing::code(
+        &host.identity.fingerprint,
+        &host_nonce,
+        &phone_nonce,
+    ));
+
+    // Ask at the PC while the phone's user confirms on their side.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, host_answer) = mpsc::channel();
+    {
+        let (approver, name, code, cancel) = (
+            host.approver.clone(),
+            hello.device_name.clone(),
+            code.clone(),
+            cancel.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(approver.approve(&name, &code, PAIRING_TIMEOUT, &cancel));
+        });
+    }
+    let reject = |writer: &mut W| -> Result<()> {
+        write_message(
+            writer,
+            &Message::PairResult(PairResult {
+                accepted: false,
+                token: None,
+                host_name: host.identity.name.clone(),
+            }),
+        )?;
+        Ok(writer.flush()?)
+    };
+    let phone_ok = match read_message(reader) {
+        Ok(Some(Message::PairConfirm(ok))) => ok,
+        other => {
+            cancel.store(true, Ordering::SeqCst);
+            bail!("pairing: phone went away ({other:?})");
+        }
+    };
+    if !phone_ok {
+        cancel.store(true, Ordering::SeqCst);
+        reject(writer)?;
+        bail!("pairing declined on the phone");
+    }
+    let pc_ok = host_answer.recv().unwrap_or(false);
+    if !pc_ok {
+        reject(writer)?;
+        bail!("pairing declined on the PC");
+    }
+    let token = host.paired.add(&hello.device_name)?;
+    write_message(
+        writer,
+        &Message::PairResult(PairResult {
+            accepted: true,
+            token: Some(token),
+            host_name: host.identity.name.clone(),
+        }),
+    )?;
+    writer.flush()?;
+    log::info!("paired with \"{}\"", hello.device_name);
+    Ok(hello.device_name.clone())
 }
 
 fn check_hello(h: &Hello) -> Result<()> {
@@ -160,7 +287,7 @@ fn check_hello(h: &Hello) -> Result<()> {
 }
 
 fn read_loop(
-    mut reader: BufReader<TcpStream>,
+    mut reader: BufReader<tls::TlsReader>,
     tx: mpsc::Sender<Incoming>,
     touches: mpsc::Sender<TouchEvent>,
 ) {
@@ -194,10 +321,10 @@ fn read_loop(
     }
 }
 
-fn stream_loop(
+fn stream_loop<W: Write>(
     source: &mut dyn capture::FrameSource,
     encoder: &mut H264Encoder,
-    writer: &mut BufWriter<TcpStream>,
+    writer: &mut W,
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     fps: u32,
