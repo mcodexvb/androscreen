@@ -240,12 +240,26 @@ class StreamClient(
             val o = DataOutputStream(BufferedOutputStream(s.outputStream))
             out = o
             synchronized(o) {
-                Protocol.write(o, Protocol.HELLO, Protocol.hello(helloInfo, known?.token, known == null))
+                // A new pairing registers our hardware-held key with the PC.
+                val deviceKey = if (known == null) DeviceKey.publicKeyHex() else null
+                Protocol.write(o, Protocol.HELLO, Protocol.hello(helloInfo, known?.token, known == null, deviceKey))
                 o.flush()
             }
 
             var first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
             if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
+            if (first.type == Protocol.AUTH_CHALLENGE && known != null) {
+                // Prove we are the tablet that paired, with the key that never leaves it.
+                val fpBytes = fingerprint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                val signature = DeviceKey.sign(DeviceKey.authMessage(fpBytes, first.payload))
+                    ?: throw SetupException("This tablet's security key is gone. Remove it on the PC and pair again.")
+                synchronized(o) {
+                    Protocol.write(o, Protocol.AUTH_PROOF, signature)
+                    o.flush()
+                }
+                first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
+                if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
+            }
             if (first.type == Protocol.PAIR_COMMIT) {
                 pair(input, o, first.payload.copyOf(32), fingerprint,
                     needsPassword = first.payload.size == 33 && (first.payload[32].toInt() and 1) == 1)

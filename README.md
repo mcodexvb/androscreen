@@ -96,6 +96,12 @@ can't make the two codes match (a commit-then-reveal exchange; see
 `crates/protocol/src/pairing.rs`). The PC stores only a hash of each phone's
 access token, in `%APPDATA%\AndroScreen`.
 
+Each tablet also makes a device key inside Android's Keystore (its secure
+hardware; the private half can't be copied out, even by the app). The PC
+saves the public half at pairing and asks for a signature on every
+connection, so a token copied off the tablet is useless on its own. Tablets
+paired by an older app version have no device key; pair them again to add one.
+
 Optionally, set a pairing password (desktop app: Connection page; command
 line: `--pair-password` or `ANDROSCREEN_PAIR_PASSWORD`). A new phone must then
 type it as well; the phone proves it knows the password without sending it,

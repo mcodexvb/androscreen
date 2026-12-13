@@ -73,6 +73,11 @@ pub mod msg_type {
     pub const PAIR_CONFIRM: u8 = 0x53;
     /// Host -> client, JSON [`super::PairResult`].
     pub const PAIR_RESULT: u8 = 0x54;
+    /// Host -> client, 32 bytes: prove you hold the device key registered at
+    /// pairing (see `pairing::device_auth_message`).
+    pub const AUTH_CHALLENGE: u8 = 0x55;
+    /// Client -> host: ECDSA P-256 SHA-256 signature (DER) over that message.
+    pub const AUTH_PROOF: u8 = 0x56;
 
     /// Client -> host, 1 byte: 1 = the phone can't show video right now
     /// (minimized), so stop sending it; 0 = resume.
@@ -142,6 +147,12 @@ pub struct Hello {
     /// The phone's frame-rate cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fps: Option<u32>,
+    /// Hex X.509 SubjectPublicKeyInfo of the phone's device key (ECDSA
+    /// P-256, kept in the phone's secure hardware). Sent when pairing; the
+    /// PC then asks for a signature on every later connection, so a copied
+    /// token is useless without the phone itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 /// Outcome of pairing, sent by the host.
@@ -672,6 +683,8 @@ pub enum Message {
     /// The phone accepts and proves it knows the PC's password
     /// (wire: `PAIR_CONFIRM` = 1 followed by `pairing::password_proof`).
     PairConfirmPassword([u8; 32]),
+    AuthChallenge([u8; 32]),
+    AuthProof(Vec<u8>),
     PairResult(PairResult),
     VideoPause(bool),
     Mouse(MouseEvent),
@@ -726,6 +739,8 @@ impl Message {
             Message::PairConfirm(ok) => (PAIR_CONFIRM, vec![*ok as u8]),
             Message::PairCommitPassword(b) => (PAIR_COMMIT, [&b[..], &[1]].concat()),
             Message::PairConfirmPassword(proof) => (PAIR_CONFIRM, [&[1], &proof[..]].concat()),
+            Message::AuthChallenge(c) => (AUTH_CHALLENGE, c.to_vec()),
+            Message::AuthProof(sig) => (AUTH_PROOF, sig.clone()),
             Message::PairResult(r) => (
                 PAIR_RESULT,
                 serde_json::to_vec(r).map_err(io::Error::other)?,
@@ -802,6 +817,9 @@ impl Message {
             PAIR_CONFIRM if payload.len() == 33 && payload[0] == 1 => {
                 Message::PairConfirmPassword(bytes32(&payload[1..])?)
             }
+            AUTH_CHALLENGE => Message::AuthChallenge(bytes32(payload)?),
+            AUTH_PROOF if payload.len() <= 80 => Message::AuthProof(payload.to_vec()),
+            AUTH_PROOF => return Err(invalid("signature too long")),
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
             VIDEO_PAUSE => Message::VideoPause(payload.first().copied().unwrap_or(0) == 1),
@@ -939,6 +957,7 @@ mod tests {
             pair: true,
             max_bitrate_kbps: Some(2000),
             max_fps: None,
+            device_key: Some("04ab".into()),
         }));
         roundtrip(Message::PairCommit([1; 32]));
         roundtrip(Message::Mouse(MouseEvent {
@@ -1019,6 +1038,8 @@ mod tests {
         roundtrip(Message::PairConfirm(true));
         roundtrip(Message::PairCommitPassword([4; 32]));
         roundtrip(Message::PairConfirmPassword([5; 32]));
+        roundtrip(Message::AuthChallenge([6; 32]));
+        roundtrip(Message::AuthProof(vec![0x30, 1, 2]));
         roundtrip(Message::PairResult(PairResult {
             accepted: true,
             token: Some("cd".into()),

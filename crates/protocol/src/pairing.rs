@@ -114,6 +114,17 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
     out
 }
 
+/// What the phone signs with its device key when the PC challenges it.
+/// Bound to the PC's certificate so a signature can't be used with another PC.
+pub fn device_auth_message(cert_fingerprint: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {
+    [
+        &b"androscreen-device-auth-v1"[..],
+        cert_fingerprint,
+        challenge,
+    ]
+    .concat()
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

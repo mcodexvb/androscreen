@@ -124,6 +124,35 @@ pub struct PairedDevice {
     pub token_hash: String,
     /// Seconds since the Unix epoch.
     pub paired_at: u64,
+    /// Hex SubjectPublicKeyInfo of the phone's hardware-held device key.
+    /// When present, the phone must sign a challenge on every connection.
+    /// Phones paired with older app versions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+}
+
+/// DER prefix of an X.509 SubjectPublicKeyInfo for an uncompressed ECDSA
+/// P-256 key; the 65-byte point follows.
+pub(crate) const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// The public point of a hex P-256 SubjectPublicKeyInfo, if it is one.
+pub fn p256_point(spki_hex: &str) -> Option<Vec<u8>> {
+    let der = androscreen_protocol::pairing::from_hex(spki_hex)?;
+    let point = der.strip_prefix(&P256_SPKI_PREFIX[..])?;
+    (point.len() == 65 && point[0] == 0x04).then(|| point.to_vec())
+}
+
+/// Checks the phone's signature over `message` with its registered key.
+pub fn verify_device_signature(spki_hex: &str, message: &[u8], signature: &[u8]) -> bool {
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+    p256_point(spki_hex).is_some_and(|point| {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(message, signature)
+            .is_ok()
+    })
 }
 
 /// Paired phones, persisted to `paired.json` on every change.
@@ -154,17 +183,23 @@ impl PairedDevices {
 
     /// Name of the phone holding this token, if it is paired.
     pub fn check(&self, token_hex: &str) -> Option<String> {
+        self.find(token_hex).map(|d| d.name)
+    }
+
+    /// The paired phone holding this token.
+    pub fn find(&self, token_hex: &str) -> Option<PairedDevice> {
         let hash = to_hex(&sha256(token_hex.as_bytes()));
         self.devices
             .lock()
             .unwrap()
             .iter()
-            .find(|d| d.token_hash == hash)
-            .map(|d| d.name.clone())
+            .find(|d| androscreen_protocol::pairing::same(d.token_hash.as_bytes(), hash.as_bytes()))
+            .cloned()
     }
 
-    /// Creates a new token for `name`, stores its hash, and returns it.
-    pub fn add(&self, name: &str) -> Result<String> {
+    /// Creates a new token for `name`, stores its hash (and the phone's
+    /// device key, if it has one), and returns the token.
+    pub fn add(&self, name: &str, device_key: Option<&str>) -> Result<String> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
         let token = to_hex(&raw);
@@ -177,6 +212,7 @@ impl PairedDevices {
             name: name.to_string(),
             token_hash: to_hex(&sha256(token.as_bytes())),
             paired_at: now,
+            device_key: device_key.map(str::to_string),
         });
         self.save(&devices)?;
         Ok(token)
@@ -218,6 +254,22 @@ mod tests {
     }
 
     #[test]
+    fn device_signatures_are_checked() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        // What Android's PublicKey.getEncoded() gives: prefix + point.
+        let spki = to_hex(&[&P256_SPKI_PREFIX[..], key.public_key().as_ref()].concat());
+        let sig = key.sign(&rng, b"hello").unwrap();
+        assert!(verify_device_signature(&spki, b"hello", sig.as_ref()));
+        assert!(!verify_device_signature(&spki, b"hellO", sig.as_ref()));
+        assert!(!verify_device_signature("00", b"hello", sig.as_ref()));
+    }
+
+    #[test]
     fn device_names_are_cleaned() {
         assert_eq!(clean_device_name("Tab S6 Lite"), "Tab S6 Lite");
         assert_eq!(clean_device_name("a\u{202E}lave\nb"), "alaveb");
@@ -240,14 +292,18 @@ mod tests {
         let dir = tmp();
         std::fs::create_dir_all(&dir).unwrap();
         let p = PairedDevices::load(&dir).unwrap();
-        let token = p.add("Tab S6 Lite").unwrap();
+        let token = p.add("Tab S6 Lite", None).unwrap();
         assert_eq!(p.check(&token).as_deref(), Some("Tab S6 Lite"));
         assert!(p.check("00").is_none());
         let on_disk = std::fs::read_to_string(dir.join("paired.json")).unwrap();
         assert!(!on_disk.contains(&token), "raw token must not be stored");
         let reloaded = PairedDevices::load(&dir).unwrap();
         assert_eq!(reloaded.check(&token).as_deref(), Some("Tab S6 Lite"));
-        let second = reloaded.add("Pixel").unwrap();
+        let second = reloaded.add("Pixel", Some("ab")).unwrap();
+        assert_eq!(
+            reloaded.find(&second).unwrap().device_key.as_deref(),
+            Some("ab")
+        );
         assert_eq!(reloaded.remove(1).unwrap().as_deref(), Some("Pixel"));
         assert!(reloaded.check(&second).is_none());
         assert_eq!(reloaded.remove(5).unwrap(), None);

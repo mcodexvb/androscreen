@@ -31,6 +31,10 @@ object Protocol {
     const val PAIR_REVEAL: Int = 0x52
     const val PAIR_CONFIRM: Int = 0x53
     const val PAIR_RESULT: Int = 0x54
+    /** PC -> tablet, 32 bytes: sign this with the device key (see DeviceKey). */
+    const val AUTH_CHALLENGE: Int = 0x55
+    /** Tablet -> PC: the ECDSA signature. */
+    const val AUTH_PROOF: Int = 0x56
     const val CLIPBOARD: Int = 0x70
     const val SCREENSHOT: Int = 0x71
     const val NOTICE: Int = 0x72
@@ -203,7 +207,7 @@ object Protocol {
         val maxFps: Int? = null,
     )
 
-    fun hello(info: HelloInfo, token: String?, pair: Boolean): ByteArray {
+    fun hello(info: HelloInfo, token: String?, pair: Boolean, deviceKey: String? = null): ByteArray {
         val o = org.json.JSONObject()
             .put("protocol_version", VERSION)
             .put("device_name", info.deviceName)
@@ -214,6 +218,7 @@ object Protocol {
         if (token != null) o.put("token", token)
         info.maxBitrateKbps?.let { o.put("max_bitrate_kbps", it) }
         info.maxFps?.let { o.put("max_fps", it) }
+        if (deviceKey != null) o.put("device_key", deviceKey)
         return o.toString().toByteArray(Charsets.UTF_8)
     }
 

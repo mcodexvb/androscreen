@@ -308,10 +308,24 @@ fn authorize<R: Read, W: Write>(
     ctl: &Control,
     password: Option<&str>,
 ) -> Result<String> {
-    if let Some(name) = hello.token.as_deref().and_then(|t| host.paired.check(t)) {
+    if let Some(device) = hello.token.as_deref().and_then(|t| host.paired.find(t)) {
         if !hello.pair {
-            return Ok(name);
+            if let Some(key) = &device.device_key {
+                prove_device(key, reader, writer, host)?;
+            } else {
+                log::info!(
+                    "\"{}\" was paired by an older app without a device key; pair it again for \
+                     stronger protection",
+                    device.name
+                );
+            }
+            return Ok(device.name);
         }
+    }
+    let device_key = hello.device_key.as_deref().filter(|k| !k.is_empty());
+    if device_key.is_some_and(|k| crate::identity::p256_point(k).is_none()) {
+        send_error(writer, "The tablet sent an unusable device key.");
+        bail!("pairing: invalid device key");
     }
     log::info!(
         "\"{}\" is not paired yet; starting pairing",
@@ -425,7 +439,7 @@ fn authorize<R: Read, W: Write>(
         reject(writer)?;
         bail!("pairing declined on the PC");
     }
-    let token = host.paired.add(&hello.device_name)?;
+    let token = host.paired.add(&hello.device_name, device_key)?;
     write_message(
         writer,
         &Message::PairResult(PairResult {
@@ -437,6 +451,34 @@ fn authorize<R: Read, W: Write>(
     writer.flush()?;
     log::info!("paired with \"{}\"", hello.device_name);
     Ok(hello.device_name.clone())
+}
+
+/// A paired phone proves it still holds the key that lives in its secure
+/// hardware. A token copied off the phone (backup, root, another app) is
+/// useless without it.
+fn prove_device<R: Read, W: Write>(
+    key: &str,
+    reader: &mut R,
+    writer: &mut W,
+    host: &Host,
+) -> Result<()> {
+    let mut challenge = [0u8; 32];
+    getrandom::fill(&mut challenge).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    write_message(writer, &Message::AuthChallenge(challenge))?;
+    writer.flush()?;
+    let signature = match read_message(reader)? {
+        Some(Message::AuthProof(s)) => s,
+        other => bail!("expected the tablet's device proof, got {other:?}"),
+    };
+    let message = pairing::device_auth_message(&host.identity.fingerprint, &challenge);
+    if !crate::identity::verify_device_signature(key, &message, &signature) {
+        send_error(
+            writer,
+            "This tablet could not prove it is the one that paired. Remove it on the PC and pair again.",
+        );
+        bail!("device key check failed");
+    }
+    Ok(())
 }
 
 /// Wrong pairing passwords in the last `PASSWORD_WINDOW`. After
@@ -940,6 +982,7 @@ mod tests {
             pair: true,
             max_bitrate_kbps: None,
             max_fps: None,
+            device_key: None,
         };
         let r = authorize(
             &hello,
@@ -952,6 +995,89 @@ mod tests {
         let answer = phone.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
         (r, answer)
+    }
+
+    /// A paired tablet with a device key connects; `sign_with_other_key`
+    /// plays a copied token on a device without the real key.
+    fn reconnect(sign_with_other_key: bool) -> Result<String> {
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING as ALG};
+        let rng = SystemRandom::new();
+        let new_key = || {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ALG, &rng).unwrap();
+            EcdsaKeyPair::from_pkcs8(&ALG, pkcs8.as_ref(), &rng).unwrap()
+        };
+        let (real, other) = (new_key(), new_key());
+        let spki = pairing::to_hex(
+            &[
+                &crate::identity::P256_SPKI_PREFIX[..],
+                real.public_key().as_ref(),
+            ]
+            .concat(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "androscreen-dev-{}-{sign_with_other_key}",
+            std::process::id()
+        ));
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let fp = identity.fingerprint;
+        let host = Host {
+            tls: crate::tls::server_config(&identity).unwrap(),
+            identity,
+            paired: Arc::new(PairedDevices::load(&dir).unwrap()),
+            approver: Arc::new(Yes),
+        };
+        let token = host.paired.add("Tab", Some(&spki)).unwrap();
+        let ctl = Control {
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(None),
+            observer: Arc::new(Quiet),
+            outbox: Mutex::new(Vec::new()),
+            streaming: AtomicBool::new(false),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signer = if sign_with_other_key { other } else { real };
+        let phone = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let challenge = match read_message(&mut s).unwrap() {
+                Some(Message::AuthChallenge(c)) => c,
+                other => panic!("expected a challenge, got {other:?}"),
+            };
+            let msg = pairing::device_auth_message(&fp, &challenge);
+            let sig = signer.sign(&SystemRandom::new(), &msg).unwrap();
+            write_message(&mut s, &Message::AuthProof(sig.as_ref().to_vec())).unwrap();
+            let _ = read_message(&mut s);
+        });
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut reader = sock.try_clone().unwrap();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device_name: "Tab".into(),
+            screen_width: 100,
+            screen_height: 100,
+            density_dpi: 160,
+            token: Some(token),
+            pair: false,
+            max_bitrate_kbps: None,
+            max_fps: None,
+            device_key: None,
+        };
+        let r = authorize(&hello, &mut reader, &mut sock, &host, &ctl, None);
+        drop(sock);
+        drop(reader);
+        phone.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        r
+    }
+
+    #[test]
+    fn paired_tablets_prove_their_device_key() {
+        assert_eq!(reconnect(false).unwrap(), "Tab");
+        assert!(
+            reconnect(true).is_err(),
+            "a copied token alone must not get in"
+        );
     }
 
     #[test]
