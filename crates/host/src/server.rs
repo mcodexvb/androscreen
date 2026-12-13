@@ -134,7 +134,9 @@ fn serve(
                 // Better a mirrored screen than none at all.
                 log::error!("second screen unavailable, mirroring instead: {e:#}");
                 ctl.emit(Event::Notice {
-                    message: format!("Second screen unavailable, mirroring instead. {e:#}"),
+                    message: format!(
+                        "Second screen unavailable, so the tablet mirrors your main screen. {e:#}"
+                    ),
                 });
                 None
             }
