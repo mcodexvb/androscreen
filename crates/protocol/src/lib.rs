@@ -19,7 +19,7 @@ pub mod h264;
 pub mod pairing;
 
 /// Bumped on any incompatible change to the framing or message layout.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Default TCP port. With USB, `adb reverse tcp:27183 tcp:27183` makes the
 /// phone's `127.0.0.1:27183` reach the PC.
@@ -73,6 +73,15 @@ pub mod msg_type {
     pub const PAIR_CONFIRM: u8 = 0x53;
     /// Host -> client, JSON [`super::PairResult`].
     pub const PAIR_RESULT: u8 = 0x54;
+
+    /// Client -> host, [`super::MouseEvent`].
+    pub const MOUSE: u8 = 0x21;
+    /// Client -> host, UTF-8 text typed on the phone's keyboard.
+    pub const TEXT: u8 = 0x22;
+    /// Client -> host, 1 byte [`super::Key`]: press and release a special key.
+    pub const KEY: u8 = 0x23;
+    /// Host -> client, UTF-8 reason, sent just before the host ends the session.
+    pub const ERROR: u8 = 0x60;
 }
 
 /// First message from the phone: who it is and what it can show.
@@ -251,6 +260,137 @@ impl TouchEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseKind {
+    /// Move to `x`, `y` (0.0..=1.0 over the video frame).
+    MoveAbsolute = 0,
+    /// Move by `x`, `y` pixels of the PC's screen (trackpad mode).
+    MoveRelative = 1,
+    ButtonDown = 2,
+    ButtonUp = 3,
+    /// Vertical wheel, `amount` in notches; positive scrolls up.
+    Wheel = 4,
+    /// Horizontal wheel, `amount` in notches; positive scrolls right.
+    HWheel = 5,
+}
+
+impl TryFrom<u8> for MouseKind {
+    type Error = io::Error;
+    fn try_from(v: u8) -> io::Result<Self> {
+        Ok(match v {
+            0 => Self::MoveAbsolute,
+            1 => Self::MoveRelative,
+            2 => Self::ButtonDown,
+            3 => Self::ButtonUp,
+            4 => Self::Wheel,
+            5 => Self::HWheel,
+            _ => return Err(invalid("unknown mouse event")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButton {
+    Left = 1,
+    Right = 2,
+    Middle = 3,
+}
+
+impl MouseButton {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            3 => Some(Self::Middle),
+            _ => None,
+        }
+    }
+}
+
+/// Mouse input from the phone's mouse and trackpad modes.
+/// Layout: kind u8, button u8 (0 if none), 2 reserved bytes, x f32, y f32,
+/// amount f32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub button: Option<MouseButton>,
+    pub x: f32,
+    pub y: f32,
+    pub amount: f32,
+}
+
+impl MouseEvent {
+    pub const SIZE: usize = 16;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(self.kind as u8);
+        out.push(self.button.map_or(0, |b| b as u8));
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.y.to_be_bytes());
+        out.extend_from_slice(&self.amount.to_be_bytes());
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != Self::SIZE {
+            return Err(invalid("mouse event has wrong size"));
+        }
+        let f = |i: usize| f32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        Ok(Self {
+            kind: MouseKind::try_from(p[0])?,
+            button: MouseButton::from_u8(p[1]),
+            x: f(4),
+            y: f(8),
+            amount: f(12),
+        })
+    }
+}
+
+/// Keys the phone's keyboard can't send as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Key {
+    Backspace = 1,
+    Enter = 2,
+    Tab = 3,
+    Escape = 4,
+    Left = 5,
+    Right = 6,
+    Up = 7,
+    Down = 8,
+    Delete = 9,
+    Home = 10,
+    End = 11,
+    PageUp = 12,
+    PageDown = 13,
+}
+
+impl Key {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        use Key::*;
+        Some(match v {
+            1 => Backspace,
+            2 => Enter,
+            3 => Tab,
+            4 => Escape,
+            5 => Left,
+            6 => Right,
+            7 => Up,
+            8 => Down,
+            9 => Delete,
+            10 => Home,
+            11 => End,
+            12 => PageUp,
+            13 => PageDown,
+            _ => return None,
+        })
+    }
+}
+
 /// A decoded message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -266,6 +406,10 @@ pub enum Message {
     PairReveal([u8; 32]),
     PairConfirm(bool),
     PairResult(PairResult),
+    Mouse(MouseEvent),
+    Text(String),
+    Key(Key),
+    Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
 }
@@ -292,6 +436,10 @@ impl Message {
                 PAIR_RESULT,
                 serde_json::to_vec(r).map_err(io::Error::other)?,
             ),
+            Message::Mouse(m) => (MOUSE, m.encode()),
+            Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
+            Message::Key(k) => (KEY, vec![*k as u8]),
+            Message::Error(e) => (ERROR, e.as_bytes().to_vec()),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
     }
@@ -319,6 +467,15 @@ impl Message {
             PAIR_REVEAL => Message::PairReveal(bytes32(payload)?),
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
+            MOUSE => Message::Mouse(MouseEvent::decode(payload)?),
+            TEXT => Message::Text(
+                String::from_utf8(payload.to_vec()).map_err(|_| invalid("text is not UTF-8"))?,
+            ),
+            KEY => match payload.first().copied().and_then(Key::from_u8) {
+                Some(k) => Message::Key(k),
+                None => Message::Unknown(KEY),
+            },
+            ERROR => Message::Error(String::from_utf8_lossy(payload).into_owned()),
             other => Message::Unknown(other),
         })
     }
@@ -397,6 +554,23 @@ mod tests {
             pair: true,
         }));
         roundtrip(Message::PairCommit([1; 32]));
+        roundtrip(Message::Mouse(MouseEvent {
+            kind: MouseKind::ButtonDown,
+            button: Some(MouseButton::Right),
+            x: 0.25,
+            y: 0.5,
+            amount: 0.0,
+        }));
+        roundtrip(Message::Mouse(MouseEvent {
+            kind: MouseKind::Wheel,
+            button: None,
+            x: 0.0,
+            y: 0.0,
+            amount: -1.5,
+        }));
+        roundtrip(Message::Text("héllo 👋".into()));
+        roundtrip(Message::Key(Key::Enter));
+        roundtrip(Message::Error("the PC declined pairing".into()));
         roundtrip(Message::PairNonce([2; 32]));
         roundtrip(Message::PairReveal([3; 32]));
         roundtrip(Message::PairConfirm(true));
@@ -445,6 +619,22 @@ mod tests {
         assert_eq!(
             ev.encode(),
             vec![0, 1, 1, 1, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0x3f, 0x80, 0, 0]
+        );
+    }
+
+    #[test]
+    fn mouse_layout_is_pinned() {
+        // The Android app writes this layout by hand; keep them in sync.
+        let ev = MouseEvent {
+            kind: MouseKind::ButtonDown,
+            button: Some(MouseButton::Right),
+            x: 0.5,
+            y: 1.0,
+            amount: -1.0,
+        };
+        assert_eq!(
+            ev.encode(),
+            vec![2, 2, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0]
         );
     }
 

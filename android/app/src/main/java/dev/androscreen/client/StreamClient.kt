@@ -1,10 +1,6 @@
 package dev.androscreen.client
 
-import android.media.MediaCodec
-import android.media.MediaFormat
-import android.os.Build
 import android.util.Log
-import android.view.Surface
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -15,9 +11,15 @@ import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** The PC ended the session and said why. Not worth retrying automatically. */
+class HostClosedException(message: String) : java.io.IOException(message)
+
+/** Pairing or version problems: retrying won't help until the user acts. */
+class SetupException(message: String) : java.io.IOException(message)
+
 /**
- * Connects to the PC host, decodes the H.264 stream onto [surface] and sends
- * touch events back. All callbacks arrive on background threads.
+ * Connects to the PC host, feeds the H.264 stream to [decoder] and sends
+ * input back. All callbacks arrive on background threads.
  */
 class StreamClient(
     private val host: String,
@@ -34,19 +36,24 @@ class StreamClient(
          */
         fun confirmPairing(code: String, identityChanged: Boolean): Boolean
         fun onPaired(hostName: String)
-        /** The host told us the video size; size the surface to match. */
+        /** The host told us the video size (at the start, and again if the PC's screen changes). */
         fun onStreamConfig(width: Int, height: Int)
-        /** The decoder needs an output surface now. Called after onStreamConfig. */
-        fun awaitSurface(): Surface?
         fun onRoundTrip(ms: Long)
-        fun onDisconnected(error: Throwable?)
+        /** [streamed] is true if video had started, i.e. this was a working session that dropped. */
+        fun onDisconnected(error: Throwable?, streamed: Boolean)
     }
+
+    val decoder = VideoDecoder { send(Protocol.REQUEST_KEYFRAME, ByteArray(0)) }
+    val address: String get() = host
+    val portNumber: Int get() = port
+    /** The PC's name once known (paired PCs, or after pairing). */
+    @Volatile var hostName: String? = null
+        private set
 
     private val running = AtomicBoolean(false)
     private var socket: java.net.Socket? = null
     private var out: DataOutputStream? = null
     private val sender = Executors.newSingleThreadExecutor()
-    private var codec: MediaCodec? = null
 
     fun start() {
         running.set(true)
@@ -57,10 +64,23 @@ class StreamClient(
         running.set(false)
         try { socket?.close() } catch (ignored: Exception) {}
         sender.shutdownNow()
+        decoder.close()
     }
 
     fun sendTouch(action: Int, pointerId: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float) {
         send(Protocol.TOUCH, Protocol.touch(action, pointerId, tool, buttons, x, y, pressure))
+    }
+
+    fun sendMouse(kind: Int, button: Int, x: Float, y: Float, amount: Float) {
+        send(Protocol.MOUSE, Protocol.mouse(kind, button, x, y, amount))
+    }
+
+    fun sendText(text: String) {
+        if (text.isNotEmpty()) send(Protocol.TEXT, text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun sendKey(key: Int) {
+        send(Protocol.KEY, byteArrayOf(key.toByte()))
     }
 
     private fun send(type: Int, payload: ByteArray) {
@@ -84,6 +104,7 @@ class StreamClient(
 
     private fun run() {
         var error: Throwable? = null
+        var streamed = false
         try {
             val raw = Socket()
             raw.tcpNoDelay = true
@@ -92,6 +113,7 @@ class StreamClient(
             socket = s
             val fingerprint = Pairing.hex(Tls.peerFingerprint(s))
             val known = paired.get(fingerprint)
+            hostName = known?.name
             val input = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))
             val o = DataOutputStream(BufferedOutputStream(s.outputStream))
             out = o
@@ -101,34 +123,26 @@ class StreamClient(
             }
 
             var first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
+            if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
             if (first.type == Protocol.PAIR_COMMIT) {
                 pair(input, o, first.payload, fingerprint)
                 first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
             } else if (known == null) {
                 // An unknown PC must pair; skipping it would let an impostor in.
-                throw java.io.IOException("this PC skipped pairing; refusing to connect")
+                throw SetupException("this PC skipped pairing; refusing to connect")
             }
+            if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
             if (first.type != Protocol.STREAM_CONFIG) throw java.io.IOException("expected stream config, got ${first.type}")
-            val cfg = JSONObject(String(first.payload, Charsets.UTF_8))
-            val version = cfg.getInt("protocol_version")
-            if (version != Protocol.VERSION) {
-                throw java.io.IOException("PC app speaks protocol v$version, this app speaks v${Protocol.VERSION}; update both")
-            }
-            val width = cfg.getInt("width")
-            val height = cfg.getInt("height")
-            listener.onStreamConfig(width, height)
-            val surface = listener.awaitSurface() ?: throw java.io.IOException("no surface to draw on")
-
-            val c = createDecoder(width, height, surface)
-            codec = c
-            val drainer = Thread({ drain(c) }, "androscreen-decoder")
-            drainer.start()
+            streamConfig(first.payload)
+            streamed = true
             startPinger()
 
             while (running.get()) {
                 val frame = Protocol.read(input) ?: break
                 when (frame.type) {
-                    Protocol.VIDEO -> queue(c, Protocol.parseVideo(frame.payload))
+                    Protocol.VIDEO -> decoder.queue(Protocol.parseVideo(frame.payload))
+                    Protocol.STREAM_CONFIG -> streamConfig(frame.payload)
+                    Protocol.ERROR -> throw HostClosedException(String(frame.payload, Charsets.UTF_8))
                     Protocol.PING -> send(Protocol.PONG, frame.payload)
                     Protocol.PONG -> {
                         val sentNs = Protocol.readU64(frame.payload)
@@ -142,14 +156,22 @@ class StreamClient(
         } finally {
             running.set(false)
             try { socket?.close() } catch (ignored: Exception) {}
-            codec?.let {
-                try { it.stop() } catch (ignored: Exception) {}
-                it.release()
-            }
-            codec = null
+            decoder.close()
             sender.shutdownNow()
-            listener.onDisconnected(error)
+            listener.onDisconnected(error, streamed)
         }
+    }
+
+    private fun streamConfig(payload: ByteArray) {
+        val cfg = JSONObject(String(payload, Charsets.UTF_8))
+        val version = cfg.getInt("protocol_version")
+        if (version != Protocol.VERSION) {
+            throw SetupException("The PC app speaks protocol v$version and this app speaks v${Protocol.VERSION}. Update both to the same release.")
+        }
+        val width = cfg.getInt("width")
+        val height = cfg.getInt("height")
+        decoder.configure(width, height)
+        listener.onStreamConfig(width, height)
     }
 
     private fun pair(input: DataInputStream, o: DataOutputStream, commitment: ByteArray, fingerprint: String) {
@@ -161,7 +183,7 @@ class StreamClient(
         val reveal = Protocol.read(input) ?: throw java.io.EOFException("PC closed the connection")
         if (reveal.type != Protocol.PAIR_REVEAL) throw java.io.IOException("unexpected pairing message ${reveal.type}")
         if (!Pairing.sha256(reveal.payload).contentEquals(commitment)) {
-            throw java.io.IOException("pairing check failed; someone may be interfering with the connection")
+            throw SetupException("Pairing check failed. Someone may be interfering with the connection.")
         }
         val fpBytes = fingerprint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val code = Pairing.format(Pairing.code(fpBytes, reveal.payload, phoneNonce))
@@ -174,52 +196,12 @@ class StreamClient(
         val result = Protocol.read(input) ?: throw java.io.EOFException("PC closed the connection")
         if (result.type != Protocol.PAIR_RESULT) throw java.io.IOException("unexpected pairing message ${result.type}")
         val r = JSONObject(String(result.payload, Charsets.UTF_8))
-        if (!ok) throw java.io.IOException("pairing cancelled")
-        if (!r.getBoolean("accepted")) throw java.io.IOException("the PC declined pairing")
-        val hostName = r.optString("host_name", host)
-        paired.put(PairedHosts.Host(fingerprint, hostName, r.getString("token"), host))
-        listener.onPaired(hostName)
-    }
-
-    private fun createDecoder(width: Int, height: Int, surface: Surface): MediaCodec {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        }
-        // Some vendor decoders buffer less when told the stream is real-time.
-        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        c.configure(format, surface, null, 0)
-        c.start()
-        return c
-    }
-
-    private fun queue(c: MediaCodec, pkt: Protocol.VideoPacket) {
-        var index: Int
-        do {
-            index = c.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (!running.get()) return
-        } while (index < 0)
-        val buf = c.getInputBuffer(index) ?: return
-        buf.clear()
-        buf.put(pkt.data, pkt.offset, pkt.size)
-        val flags = if (pkt.isConfig) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
-        c.queueInputBuffer(index, 0, pkt.size, pkt.ptsUs, flags)
-    }
-
-    private fun drain(c: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
-        try {
-            while (running.get()) {
-                val index = c.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
-                if (index >= 0) {
-                    // Render immediately: we want the newest frame, not smooth pacing.
-                    c.releaseOutputBuffer(index, true)
-                }
-            }
-        } catch (e: IllegalStateException) {
-            // Codec was released while we were waiting; normal on disconnect.
-        }
+        if (!ok) throw SetupException("Pairing cancelled.")
+        if (!r.getBoolean("accepted")) throw SetupException("The PC declined pairing.")
+        val name = r.optString("host_name", host)
+        paired.put(PairedHosts.Host(fingerprint, name, r.getString("token"), host))
+        hostName = name
+        listener.onPaired(name)
     }
 
     private fun startPinger() {
@@ -234,8 +216,6 @@ class StreamClient(
     companion object {
         private const val TAG = "AndroScreen"
         private const val CONNECT_TIMEOUT_MS = 5000
-        private const val INPUT_TIMEOUT_US = 10_000L
-        private const val OUTPUT_TIMEOUT_US = 10_000L
         private const val PING_INTERVAL_MS = 2000L
     }
 }

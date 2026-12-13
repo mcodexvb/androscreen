@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
  * [type u8][length u32 BE][payload], all numbers big-endian.
  */
 object Protocol {
-    const val VERSION = 3
+    const val VERSION = 4
     const val DEFAULT_PORT = 27183
     const val MAX_PAYLOAD = 16 * 1024 * 1024
 
@@ -18,6 +18,9 @@ object Protocol {
     const val STREAM_CONFIG: Int = 0x02
     const val VIDEO: Int = 0x10
     const val TOUCH: Int = 0x20
+    const val MOUSE: Int = 0x21
+    const val TEXT: Int = 0x22
+    const val KEY: Int = 0x23
     const val PING: Int = 0x30
     const val PONG: Int = 0x31
     const val REQUEST_KEYFRAME: Int = 0x40
@@ -26,6 +29,8 @@ object Protocol {
     const val PAIR_REVEAL: Int = 0x52
     const val PAIR_CONFIRM: Int = 0x53
     const val PAIR_RESULT: Int = 0x54
+    /** Host -> phone, UTF-8 reason, just before the host ends the session. */
+    const val ERROR: Int = 0x60
 
     const val VIDEO_FLAG_CONFIG = 0b01
     const val VIDEO_FLAG_KEYFRAME = 0b10
@@ -42,6 +47,31 @@ object Protocol {
     const val TOOL_ERASER = 2
 
     const val BUTTON_BARREL = 0b01
+
+    const val MOUSE_MOVE_ABSOLUTE = 0
+    const val MOUSE_MOVE_RELATIVE = 1
+    const val MOUSE_BUTTON_DOWN = 2
+    const val MOUSE_BUTTON_UP = 3
+    const val MOUSE_WHEEL = 4
+    const val MOUSE_HWHEEL = 5
+
+    const val MOUSE_LEFT = 1
+    const val MOUSE_RIGHT = 2
+    const val MOUSE_MIDDLE = 3
+
+    const val KEY_BACKSPACE = 1
+    const val KEY_ENTER = 2
+    const val KEY_TAB = 3
+    const val KEY_ESCAPE = 4
+    const val KEY_LEFT = 5
+    const val KEY_RIGHT = 6
+    const val KEY_UP = 7
+    const val KEY_DOWN = 8
+    const val KEY_DELETE = 9
+    const val KEY_HOME = 10
+    const val KEY_END = 11
+    const val KEY_PAGE_UP = 12
+    const val KEY_PAGE_DOWN = 13
 
     class Frame(val type: Int, val payload: ByteArray)
 
@@ -86,6 +116,18 @@ object Protocol {
             .putFloat(x)
             .putFloat(y)
             .putFloat(pressure)
+            .array()
+
+    /** kind u8, button u8 (0 = none), 2 reserved bytes, x f32, y f32, amount f32. */
+    fun mouse(kind: Int, button: Int, x: Float, y: Float, amount: Float): ByteArray =
+        ByteBuffer.allocate(16)
+            .put(kind.toByte())
+            .put(button.toByte())
+            .put(0)
+            .put(0)
+            .putFloat(x)
+            .putFloat(y)
+            .putFloat(amount)
             .array()
 
     fun u64(value: Long): ByteArray = ByteBuffer.allocate(8).putLong(value).array()

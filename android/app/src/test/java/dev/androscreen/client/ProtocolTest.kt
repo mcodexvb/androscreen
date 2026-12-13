@@ -20,6 +20,16 @@ class ProtocolTest {
     }
 
     @Test
+    fun mouseLayoutMatchesRust() {
+        // Same bytes as mouse_layout_is_pinned in crates/protocol/src/lib.rs.
+        val expected = byteArrayOf(
+            2, 2, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80.toByte(), 0, 0, 0xbf.toByte(), 0x80.toByte(), 0, 0,
+        )
+        val actual = Protocol.mouse(Protocol.MOUSE_BUTTON_DOWN, Protocol.MOUSE_RIGHT, 0.5f, 1.0f, -1.0f)
+        assertArrayEquals(expected, actual)
+    }
+
+    @Test
     fun framingRoundTrips() {
         val bytes = ByteArrayOutputStream()
         Protocol.write(DataOutputStream(bytes), Protocol.PING, Protocol.u64(42))

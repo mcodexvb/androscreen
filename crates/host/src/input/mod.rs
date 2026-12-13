@@ -5,7 +5,7 @@
 //! [`Injector`] then hands those frames to the OS (Windows: synthetic pointer
 //! devices, see `windows.rs`).
 
-use androscreen_protocol::{Tool, TouchAction, TouchEvent};
+use androscreen_protocol::{Key, MouseEvent, MouseKind, Tool, TouchAction, TouchEvent};
 use anyhow::Result;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -341,10 +341,93 @@ impl PenTracker {
     }
 }
 
+/// Everything the phone can send as input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    Touch(TouchEvent),
+    Mouse(MouseEvent),
+    Text(String),
+    Key(Key),
+}
+
+/// A mouse action resolved to desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MouseAction {
+    MoveTo(i32, i32),
+    /// Relative move in whole pixels.
+    MoveBy(i32, i32),
+    Button(androscreen_protocol::MouseButton, bool),
+    /// Wheel in 1/120 notch units (Windows WHEEL_DELTA); positive = up/right.
+    Wheel {
+        delta: i32,
+        horizontal: bool,
+    },
+}
+
+/// Turns phone mouse events into [`MouseAction`]s. Keeps the sub-pixel and
+/// sub-notch remainders so slow trackpad moves and scrolls aren't lost.
+#[derive(Default)]
+pub struct MouseTracker {
+    rem_x: f32,
+    rem_y: f32,
+    rem_wheel: f32,
+    rem_hwheel: f32,
+}
+
+impl MouseTracker {
+    pub fn handle(&mut self, ev: &MouseEvent, rect: Rect) -> Option<MouseAction> {
+        match ev.kind {
+            MouseKind::MoveAbsolute => {
+                let (x, y) = rect.map(ev.x, ev.y);
+                Some(MouseAction::MoveTo(x, y))
+            }
+            MouseKind::MoveRelative => {
+                let fx = self.rem_x + ev.x;
+                let fy = self.rem_y + ev.y;
+                let (dx, dy) = (fx.trunc(), fy.trunc());
+                self.rem_x = fx - dx;
+                self.rem_y = fy - dy;
+                (dx != 0.0 || dy != 0.0).then_some(MouseAction::MoveBy(dx as i32, dy as i32))
+            }
+            MouseKind::ButtonDown | MouseKind::ButtonUp => ev
+                .button
+                .map(|b| MouseAction::Button(b, ev.kind == MouseKind::ButtonDown)),
+            MouseKind::Wheel | MouseKind::HWheel => {
+                let horizontal = ev.kind == MouseKind::HWheel;
+                let rem = if horizontal {
+                    &mut self.rem_hwheel
+                } else {
+                    &mut self.rem_wheel
+                };
+                let total = *rem + ev.amount * 120.0;
+                let delta = total.trunc();
+                *rem = total - delta;
+                (delta != 0.0).then_some(MouseAction::Wheel {
+                    delta: delta as i32,
+                    horizontal,
+                })
+            }
+        }
+    }
+}
+
 /// Delivers frames to the OS.
 pub trait Injector {
     fn touch(&mut self, frame: &[TouchContact]) -> Result<()>;
     fn pen(&mut self, sample: &PenSample) -> Result<()>;
+    fn mouse(&mut self, _action: MouseAction) -> Result<()> {
+        Ok(())
+    }
+    fn text(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    fn key(&mut self, _key: Key) -> Result<()> {
+        Ok(())
+    }
+    /// Releases mouse buttons still held when the session ends.
+    fn release_buttons(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Used when injection is disabled or unsupported. Frames are still logged
@@ -404,25 +487,20 @@ fn make_injector(rect: Option<Rect>, enabled: bool) -> Box<dyn Injector> {
 /// monitor moves or changes resolution.
 pub type SharedRect = std::sync::Arc<std::sync::Mutex<Option<Rect>>>;
 
-pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<TouchEvent> {
-    let (tx, rx) = mpsc::channel::<TouchEvent>();
+pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<InputEvent> {
+    let (tx, rx) = mpsc::channel::<InputEvent>();
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
             let mut injector = make_injector(*shared.lock().unwrap(), enabled);
             let mut touch = TouchTracker::default();
             let mut pen = PenTracker::default();
+            let mut mouse = MouseTracker::default();
             let mut errors = ErrorLog::default();
             loop {
                 match rx.recv_timeout(KEEPALIVE) {
-                    Ok(ev) => {
-                        let rect = shared.lock().unwrap().unwrap_or(Rect {
-                            left: 0,
-                            top: 0,
-                            width: 1,
-                            height: 1,
-                        });
-                        let point = rect.map(ev.x, ev.y);
+                    Ok(InputEvent::Touch(ev)) => {
+                        let point = current_rect(&shared).map(ev.x, ev.y);
                         match ev.tool {
                             Tool::Finger => {
                                 if let Some(frame) =
@@ -439,6 +517,20 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<TouchEvent> {
                                 }
                             }
                         }
+                    }
+                    Ok(InputEvent::Mouse(ev)) => {
+                        if let Some(a) = mouse.handle(&ev, current_rect(&shared)) {
+                            log::trace!("mouse {a:?}");
+                            errors.check(injector.mouse(a));
+                        }
+                    }
+                    Ok(InputEvent::Text(t)) => {
+                        log::debug!("text ({} chars)", t.chars().count());
+                        errors.check(injector.text(&t));
+                    }
+                    Ok(InputEvent::Key(k)) => {
+                        log::debug!("key {k:?}");
+                        errors.check(injector.key(k));
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(frame) = touch.refresh() {
@@ -459,6 +551,7 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<TouchEvent> {
                             log_pen(&s);
                             errors.check(injector.pen(&s));
                         }
+                        errors.check(injector.release_buttons());
                         return;
                     }
                 }
@@ -466,6 +559,15 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<TouchEvent> {
         })
         .expect("spawning input thread");
     tx
+}
+
+fn current_rect(shared: &SharedRect) -> Rect {
+    shared.lock().unwrap().unwrap_or(Rect {
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+    })
 }
 
 /// Logs the first injection error and then only a count, so a stuck
@@ -492,6 +594,65 @@ impl ErrorLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mev(kind: MouseKind, x: f32, y: f32, amount: f32) -> MouseEvent {
+        MouseEvent {
+            kind,
+            button: Some(androscreen_protocol::MouseButton::Left),
+            x,
+            y,
+            amount,
+        }
+    }
+
+    #[test]
+    fn mouse_relative_keeps_fractions() {
+        let r = Rect {
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut m = MouseTracker::default();
+        assert_eq!(
+            m.handle(&mev(MouseKind::MoveRelative, 0.6, -0.4, 0.0), r),
+            None
+        );
+        assert_eq!(
+            m.handle(&mev(MouseKind::MoveRelative, 0.6, -0.7, 0.0), r),
+            Some(MouseAction::MoveBy(1, -1))
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_and_absolute() {
+        let r = Rect {
+            left: 1920,
+            top: 0,
+            width: 2000,
+            height: 1200,
+        };
+        let mut m = MouseTracker::default();
+        assert_eq!(
+            m.handle(&mev(MouseKind::MoveAbsolute, 1.0, 0.0, 0.0), r),
+            Some(MouseAction::MoveTo(3919, 0))
+        );
+        assert_eq!(m.handle(&mev(MouseKind::Wheel, 0.0, 0.0, 0.004), r), None);
+        assert_eq!(
+            m.handle(&mev(MouseKind::Wheel, 0.0, 0.0, 1.0), r),
+            Some(MouseAction::Wheel {
+                delta: 120,
+                horizontal: false
+            })
+        );
+        assert_eq!(
+            m.handle(&mev(MouseKind::ButtonUp, 0.0, 0.0, 0.0), r),
+            Some(MouseAction::Button(
+                androscreen_protocol::MouseButton::Left,
+                false
+            ))
+        );
+    }
 
     #[test]
     fn rect_maps_corners() {

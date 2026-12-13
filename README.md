@@ -12,7 +12,8 @@ PC by touching the phone. Windows first, Linux later.
 | 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | done |
 | 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | done |
 | 4. Secure Wi-Fi | TLS encryption, one-time pairing with a 6-digit code, LAN discovery | done |
-| Desktop app | Windows installer, tray icon, pairing dialog, settings, start with Windows | **this release** |
+| Desktop app | Windows installer, tray icon, pairing dialog, settings, start with Windows | done |
+| Tablet app | Mouse and trackpad modes, keyboard, picture-in-picture, stays connected in the background, auto-reconnect | **this release** |
 | 5. Several phones | Third screen and beyond | planned |
 | 6. Linux host | PipeWire capture, uinput touch | planned |
 
@@ -115,6 +116,24 @@ Fingers become Windows multi-touch (up to 10 fingers, so pinch-zoom, two-finger
 scroll and edge swipes work like on a touchscreen laptop). An active stylus such
 as the S Pen becomes a Windows pen, with pressure, hover, the side button
 (right-click in most apps) and the eraser end.
+
+## The tablet app
+
+- **Toolbar**: tap the small handle at the top (or press Back) for Touch / Mouse /
+  Trackpad, Keyboard, Minimize, Settings and Disconnect.
+- **Touch** acts like a touchscreen. **Mouse** puts the pointer under your finger:
+  tap to click, touch and drag to drag, long-press for a right-click (keep the
+  finger down and move to hover), two fingers to scroll, two-finger tap for a
+  right-click. **Trackpad** works like a laptop touchpad: slide to move, tap to
+  click, tap then drag to drag, two fingers to scroll. The pen is always a pen.
+- **Keyboard** types on the PC, including Backspace, Enter, Tab and arrows. A
+  keyboard attached to the tablet works too.
+- **Minimize** shrinks the PC's screen to a floating window (picture-in-picture),
+  also when you press Home. The connection stays up in the background with a
+  notification that has a Disconnect button; swiping the app away disconnects.
+- If Wi-Fi or USB drops, the app reconnects by itself for up to two minutes.
+  When the PC ends the session it says why.
+- If the PC's resolution changes, the picture follows without stretching.
 
 Windows does not let a normal app send input into windows running as
 administrator. To control those, run `androscreen` as administrator too.

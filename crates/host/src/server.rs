@@ -11,8 +11,8 @@ use crate::service::{Control, Event, LogObserver, Service};
 use crate::{tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
-    pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, TouchEvent,
-    VideoPacket, PROTOCOL_VERSION,
+    pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, VideoPacket,
+    PROTOCOL_VERSION,
 };
 use anyhow::{bail, Result};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -112,7 +112,10 @@ fn serve(
         Some(other) => bail!("expected Hello, got {other:?}"),
         None => return Ok(()),
     };
-    check_hello(&hello)?;
+    if let Err(e) = check_hello(&hello) {
+        send_error(&mut writer, &format!("{e:#}"));
+        return Err(e);
+    }
     guard.set_timeout(Some(PAIRING_TIMEOUT));
     let device = authorize(&hello, &mut reader, &mut writer, host, ctl)?;
     *device_out = Some(device.clone());
@@ -144,7 +147,16 @@ fn serve(
     } else {
         None
     };
-    let mut source = capture::open(args, virtual_monitor.as_ref().map(|v| v.device_name()))?;
+    let mut source = match capture::open(args, virtual_monitor.as_ref().map(|v| v.device_name())) {
+        Ok(s) => s,
+        Err(e) => {
+            send_error(
+                &mut writer,
+                &format!("The PC could not capture the screen: {e:#}"),
+            );
+            return Err(e);
+        }
+    };
     let (width, height) = fit_size(
         source.size(),
         (hello.screen_width, hello.screen_height),
@@ -194,10 +206,21 @@ fn serve(
         &mut writer,
         &rx,
         &closed,
-        args.fps,
+        args,
+        (hello.screen_width, hello.screen_height),
         &touch_area,
         ctl,
     );
+    // Tell the phone why the session ends, so it can say so instead of a
+    // bare "disconnected".
+    let reason = match &result {
+        Err(e) => Some(format!("{e:#}")),
+        Ok(()) if ctl.stopping() => Some("Sharing was stopped on the PC.".to_string()),
+        Ok(()) => None,
+    };
+    if let Some(reason) = reason {
+        send_error(&mut writer, &reason);
+    }
     if let Ok(mut w) = writer.into_inner() {
         w.close();
     }
@@ -309,6 +332,13 @@ fn authorize<R: Read, W: Write>(
     Ok(hello.device_name.clone())
 }
 
+/// Best effort: tells the phone why the PC is ending the session.
+fn send_error<W: Write>(writer: &mut W, reason: &str) {
+    if write_message(writer, &Message::Error(reason.to_string())).is_ok() {
+        let _ = writer.flush();
+    }
+}
+
 fn check_hello(h: &Hello) -> Result<()> {
     if h.protocol_version != PROTOCOL_VERSION {
         bail!(
@@ -323,7 +353,7 @@ fn check_hello(h: &Hello) -> Result<()> {
 fn read_loop(
     mut reader: BufReader<tls::TlsReader>,
     tx: mpsc::Sender<Incoming>,
-    touches: mpsc::Sender<TouchEvent>,
+    touches: mpsc::Sender<input::InputEvent>,
 ) {
     loop {
         let msg = match read_message(&mut reader) {
@@ -338,7 +368,25 @@ fn read_loop(
             Message::Ping(t) => Incoming::Ping(t),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
             Message::Touch(t) => {
-                if touches.send(t).is_err() {
+                if touches.send(input::InputEvent::Touch(t)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Message::Mouse(m) => {
+                if touches.send(input::InputEvent::Mouse(m)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Message::Text(t) => {
+                if touches.send(input::InputEvent::Text(t)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Message::Key(k) => {
+                if touches.send(input::InputEvent::Key(k)).is_err() {
                     return;
                 }
                 continue;
@@ -362,13 +410,15 @@ fn stream_loop<W: Write>(
     writer: &mut W,
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
-    fps: u32,
+    args: &Args,
+    phone: (u32, u32),
     touch_area: &input::SharedRect,
     ctl: &Control,
 ) -> Result<()> {
-    let (w, h) = encoder.size();
+    let (mut w, mut h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
-    let interval = Duration::from_secs(1) / fps;
+    let mut source_size = source.size();
+    let interval = Duration::from_secs(1) / args.fps.max(1);
     let start = Instant::now();
     let mut have_picture = false;
     let mut last_sent = Instant::now();
@@ -397,6 +447,31 @@ fn stream_loop<W: Write>(
 
         let fresh = match source.next_frame(interval)? {
             Some(frame) => {
+                // The monitor changed resolution: re-fit the stream so the
+                // phone shows the new shape instead of stretching the old one.
+                if (frame.width, frame.height) != source_size {
+                    source_size = (frame.width, frame.height);
+                    let (nw, nh) = fit_size(source_size, phone, args.max_size);
+                    if (nw, nh) != (w, h) {
+                        log::info!(
+                            "screen is now {}x{}; streaming {nw}x{nh}",
+                            source_size.0,
+                            source_size.1
+                        );
+                        *encoder = H264Encoder::new(nw, nh, args.fps, args.bitrate_kbps)?;
+                        (w, h) = (nw, nh);
+                        i420 = vec![0u8; (w * h * 3 / 2) as usize];
+                        write_message(
+                            writer,
+                            &Message::StreamConfig(StreamConfig {
+                                protocol_version: PROTOCOL_VERSION,
+                                codec: "h264".into(),
+                                width: w,
+                                height: h,
+                            }),
+                        )?;
+                    }
+                }
                 bgra_to_i420(&frame, w, h, &mut i420);
                 have_picture = true;
                 true

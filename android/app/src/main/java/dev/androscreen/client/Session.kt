@@ -1,0 +1,283 @@
+package dev.androscreen.client
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+
+/**
+ * The connection to the PC. Lives for the whole process, not just the
+ * screen, so the session survives minimizing, picture-in-picture and
+ * rotation. A foreground service ([ConnectionService]) keeps the process
+ * alive while connected.
+ */
+object Session {
+    enum class State { IDLE, CONNECTING, STREAMING, RECONNECTING }
+
+    /** What the screen shows. All calls arrive on the main thread. */
+    interface Ui {
+        fun onStateChanged()
+        fun onVideoSize(width: Int, height: Int)
+        fun onRoundTrip(ms: Long)
+        /** Blocks the connection thread until the user answers. Called off the main thread. */
+        fun confirmPairing(code: String, identityChanged: Boolean): Boolean
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var app: Context
+    private val settings by lazy { Settings(app) }
+    private val paired by lazy { PairedHosts(app) }
+
+    @Volatile var ui: Ui? = null
+    var state = State.IDLE
+        private set
+    var client: StreamClient? = null
+        private set
+    /** Why the last session ended, for the connect screen. */
+    var message: String = ""
+        private set
+    var videoWidth = 0
+        private set
+    var videoHeight = 0
+        private set
+    /** Seconds until the next reconnect attempt, while [State.RECONNECTING]. */
+    var retryIn = 0
+        private set
+
+    private var target: Triple<String, Int, Protocol.HelloInfo>? = null
+    private var attempt = 0
+    private var reconnectStarted = 0L
+    private val retry = Runnable { tick() }
+    /** Tells callbacks of the current client from those of one already replaced. */
+    private var generation = 0
+
+    fun init(context: Context) {
+        if (!::app.isInitialized) app = context.applicationContext
+    }
+
+    val hostName: String get() = client?.hostName ?: target?.first ?: ""
+
+    fun connect(host: String, port: Int, info: Protocol.HelloInfo) {
+        if (client != null) return
+        main.removeCallbacks(retry)
+        target = Triple(host, port, info)
+        attempt = 0
+        message = "Connecting to $host…"
+        start()
+        ConnectionService.start(app)
+    }
+
+    /** The user ended the session. */
+    fun disconnect(reason: String = "Disconnected") {
+        main.removeCallbacks(retry)
+        target = null
+        val c = client
+        client = null
+        c?.stop()
+        message = reason
+        setState(State.IDLE)
+        ConnectionService.stop(app)
+    }
+
+    private fun start() {
+        val (host, port, info) = target ?: return
+        setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
+        generation += 1
+        client = StreamClient(host, port, info, paired, Bound(generation)).also { it.start() }
+    }
+
+    private fun setState(s: State) {
+        state = s
+        ui?.onStateChanged()
+        ConnectionService.update(app)
+    }
+
+    private fun tick() {
+        if (target == null) return
+        retryIn -= 1
+        if (retryIn <= 0) {
+            start()
+        } else {
+            ui?.onStateChanged()
+            main.postDelayed(retry, 1000)
+        }
+    }
+
+    /** Callbacks from one client; ignored once that client has been replaced. */
+    private class Bound(val gen: Int) : StreamClient.Listener {
+        private fun current() = gen == generation && client != null
+
+        override fun confirmPairing(code: String, identityChanged: Boolean): Boolean =
+            ui?.confirmPairing(code, identityChanged) ?: false
+
+        override fun onPaired(hostName: String) {
+            main.post { if (current()) { message = "Paired with $hostName"; ui?.onStateChanged() } }
+        }
+
+        override fun onStreamConfig(width: Int, height: Int) {
+            main.post { if (current()) streaming(width, height) }
+        }
+
+        override fun onRoundTrip(ms: Long) {
+            main.post { if (current()) ui?.onRoundTrip(ms) }
+        }
+
+        override fun onDisconnected(error: Throwable?, streamed: Boolean) {
+            main.post { if (current()) ended(error, streamed) }
+        }
+    }
+
+    private fun streaming(width: Int, height: Int) {
+        videoWidth = width
+        videoHeight = height
+        attempt = 0
+        val t = target
+        val c = client
+        if (t != null && c != null) {
+            settings.lastPc = Settings.LastPc(t.first, t.second, c.hostName ?: t.first)
+        }
+        if (state != State.STREAMING) setState(State.STREAMING)
+        ui?.onVideoSize(width, height)
+    }
+
+    private fun ended(error: Throwable?, streamed: Boolean) {
+        if (target == null) return
+        client = null
+        val reason = when (error) {
+            null -> "The PC ended the session."
+            is HostClosedException -> error.message ?: "The PC ended the session."
+            is SetupException -> error.message ?: "Could not connect."
+            else -> "Connection lost: ${error.message ?: error.javaClass.simpleName}"
+        }
+        Log.i(TAG, "session ended: $reason")
+        val retryable = error != null && error !is HostClosedException && error !is SetupException
+        val wasWorking = streamed || state == State.RECONNECTING
+        if (settings.autoReconnect && retryable && wasWorking) {
+            if (attempt == 0) reconnectStarted = System.currentTimeMillis()
+            if (System.currentTimeMillis() - reconnectStarted < GIVE_UP_MS) {
+                attempt += 1
+                retryIn = BACKOFF_S[(attempt - 1).coerceAtMost(BACKOFF_S.size - 1)]
+                message = reason
+                setState(State.RECONNECTING)
+                main.postDelayed(retry, 1000)
+                return
+            }
+        }
+        target = null
+        message = reason
+        setState(State.IDLE)
+        ConnectionService.stop(app)
+    }
+
+    private const val TAG = "AndroScreen"
+    private const val GIVE_UP_MS = 2 * 60 * 1000L
+    private val BACKOFF_S = intArrayOf(1, 2, 3, 5, 8, 10)
+}
+
+/** Keeps the app alive while connected and shows a notification with Disconnect. */
+class ConnectionService : android.app.Service() {
+    override fun onBind(intent: Intent?) = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            Session.disconnect()
+            return START_NOT_STICKY
+        }
+        val n = notification(this)
+        try {
+            foreground = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(ID, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(ID, n)
+            }
+        } catch (e: Exception) {
+            Log.w("AndroScreen", "could not run in the foreground", e)
+            stopSelf()
+        }
+        // The session may have ended before the service got going.
+        if (Session.state == Session.State.IDLE) stopSelf()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        foreground = false
+        super.onDestroy()
+    }
+
+    /** Swiping the app away from Recents ends the session. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Session.disconnect()
+        stopSelf()
+    }
+
+    companion object {
+        private const val ID = 1
+        private const val CHANNEL = "connection"
+        private const val ACTION_DISCONNECT = "dev.androscreen.client.DISCONNECT"
+        private var running = false
+        /** Stopping a service before it called startForeground crashes the app, so wait for that. */
+        @Volatile private var foreground = false
+
+        fun start(context: Context) {
+            try {
+                context.startForegroundService(Intent(context, ConnectionService::class.java))
+                running = true
+            } catch (e: Exception) {
+                Log.w("AndroScreen", "could not start the connection service", e)
+            }
+        }
+
+        fun stop(context: Context) {
+            if (!running) return
+            running = false
+            // If it hasn't started yet, onStartCommand sees the session is over and stops itself.
+            if (foreground) context.stopService(Intent(context, ConnectionService::class.java))
+        }
+
+        /** Refreshes the notification text. */
+        fun update(context: Context) {
+            if (!running || Session.state == Session.State.IDLE) return
+            val nm = context.getSystemService(android.app.NotificationManager::class.java)!!
+            try { nm.notify(ID, notification(context)) } catch (ignored: SecurityException) {}
+        }
+
+        private fun notification(context: Context): android.app.Notification {
+            val nm = context.getSystemService(android.app.NotificationManager::class.java)!!
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(CHANNEL, "Connection", android.app.NotificationManager.IMPORTANCE_LOW)
+                        .apply { description = "Shown while the tablet is connected to a PC" }
+                )
+            }
+            val flags = android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+            val open = android.app.PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                flags,
+            )
+            val disconnect = android.app.PendingIntent.getService(
+                context, 1,
+                Intent(context, ConnectionService::class.java).setAction(ACTION_DISCONNECT),
+                flags,
+            )
+            val text = when (Session.state) {
+                Session.State.STREAMING -> "Connected to ${Session.hostName}"
+                Session.State.RECONNECTING -> "Connection lost. Reconnecting…"
+                else -> "Connecting…"
+            }
+            return android.app.Notification.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(context.getString(R.string.app_name))
+                .setContentText(text)
+                .setContentIntent(open)
+                .setOngoing(true)
+                .addAction(
+                    android.app.Notification.Action.Builder(null, "Disconnect", disconnect).build()
+                )
+                .build()
+        }
+    }
+}
