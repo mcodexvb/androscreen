@@ -64,9 +64,67 @@ fn pack(hi: u32, lo: u32) -> u64 {
 }
 
 impl HwEncoder {
+    /// Tries every hardware H.264 encoder Windows lists (a laptop may have
+    /// both an Intel and an NVIDIA or AMD one) and keeps the first that
+    /// accepts the settings and passes a test frame.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
         startup()?;
-        let (mft, name) = find_encoder()?;
+        let mut last = anyhow!("this PC has no hardware H.264 encoder");
+        for (activate, name) in list_encoders()? {
+            let mft = match unsafe { activate.ActivateObject::<IMFTransform>() } {
+                Ok(t) => t,
+                Err(e) => {
+                    log::info!("hardware encoder {name}: {e}");
+                    last = anyhow!("{name}: {e}");
+                    continue;
+                }
+            };
+            let tried = Self::configure(mft, name.clone(), width, height, fps, bitrate_kbps)
+                .and_then(|mut enc| enc.self_test().map(|()| enc));
+            match tried {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    log::info!("hardware encoder {name} not usable: {e:#}");
+                    let _ = unsafe { activate.ShutdownObject() };
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Encodes a few plain frames and checks a keyframe comes out, so a
+    /// driver that accepts the settings but produces nothing is skipped.
+    fn self_test(&mut self) -> Result<()> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut frame = vec![128u8; w * h * 3 / 2];
+        frame[..w * h].fill(60);
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.extend(self.encode(&frame)?);
+            if has_idr(&got) {
+                // Drop any test output still on its way, then start the
+                // real stream with a fresh keyframe.
+                let until = Instant::now() + Duration::from_millis(30);
+                while Instant::now() < until {
+                    self.pump(&mut Vec::new())?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.force_keyframe();
+                return Ok(());
+            }
+        }
+        bail!("no picture came out of the encoder")
+    }
+
+    fn configure(
+        mft: IMFTransform,
+        name: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self> {
         unsafe {
             let attrs = mft.GetAttributes().context("encoder attributes")?;
             // Hardware MFTs are async and refuse to work until unlocked.
@@ -319,6 +377,12 @@ fn blob(t: &IMFMediaType, key: &GUID) -> Option<Vec<u8>> {
 }
 
 /// Whether an Annex-B access unit contains an SPS.
+/// Whether an Annex-B access unit contains an IDR slice.
+fn has_idr(au: &[u8]) -> bool {
+    au.windows(4)
+        .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1f == 5)
+}
+
 fn has_sps(au: &[u8]) -> bool {
     au.windows(4)
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1f == 7)
@@ -336,8 +400,8 @@ pub fn i420_to_nv12(i420: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// The first hardware H.264 encoder Windows offers.
-fn find_encoder() -> Result<(IMFTransform, String)> {
+/// The hardware H.264 encoders Windows offers, best first.
+fn list_encoders() -> Result<Vec<(IMFActivate, String)>> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -364,15 +428,14 @@ fn find_encoder() -> Result<(IMFTransform, String)> {
         if !list.is_null() {
             CoTaskMemFree(Some(list as *const _));
         }
-        let mut last = anyhow!("this PC has no hardware H.264 encoder");
-        for a in activates.into_iter().flatten() {
-            let name = friendly_name(&a).unwrap_or_else(|| "hardware encoder".into());
-            match a.ActivateObject::<IMFTransform>() {
-                Ok(t) => return Ok((t, name)),
-                Err(e) => last = anyhow!("{name}: {e}"),
-            }
-        }
-        Err(last)
+        Ok(activates
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                let name = friendly_name(&a).unwrap_or_else(|| "hardware encoder".into());
+                (a, name)
+            })
+            .collect())
     }
 }
 
