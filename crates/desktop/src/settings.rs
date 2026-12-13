@@ -36,6 +36,8 @@ pub struct Settings {
     pub port: u16,
     /// Start sharing as soon as the app opens.
     pub start_sharing_on_launch: bool,
+    /// Optional password a new tablet must enter to pair. Empty: none.
+    pub pair_password: String,
 }
 
 impl Default for Settings {
@@ -59,6 +61,7 @@ impl Default for Settings {
             adb_path: "adb".into(),
             port: 27183,
             start_sharing_on_launch: true,
+            pair_password: String::new(),
         }
     }
 }
@@ -116,6 +119,10 @@ impl Settings {
         if !self.discovery {
             a.push("--no-discovery".into());
         }
+        if !self.pair_password.is_empty() {
+            // One argument, so a password starting with "-" isn't read as a flag.
+            a.push(format!("--pair-password={}", self.pair_password));
+        }
         a
     }
 }
@@ -134,6 +141,16 @@ mod tests {
         assert!(args.bind.is_unspecified());
         assert!(!args.no_input);
         assert_eq!(args.extend, cfg!(windows));
+    }
+
+    #[test]
+    fn pairing_password_is_passed_on() {
+        let s = Settings {
+            pair_password: "-tricky pass".into(),
+            ..Settings::default()
+        };
+        let args = Args::try_parse_from(s.host_args()).unwrap();
+        assert_eq!(args.pair_password.as_deref(), Some("-tricky pass"));
     }
 
     #[test]

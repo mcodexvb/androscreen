@@ -33,11 +33,12 @@ class StreamClient(
 ) {
     interface Listener {
         /**
-         * First connection to this PC: show [code] and return true only if the
-         * user confirms the PC shows the same code. Blocks until answered.
+         * First connection to this PC: show [code] and wait until the user
+         * confirms the PC shows the same code. Returns null if they cancel,
+         * otherwise the PC password they typed ("" unless [needsPassword]).
          * [identityChanged] means a different PC used to answer at this address.
          */
-        fun confirmPairing(code: String, identityChanged: Boolean): Boolean
+        fun confirmPairing(code: String, identityChanged: Boolean, needsPassword: Boolean): String?
         fun onPaired(hostName: String)
         /** The host told us the video size (at the start, and again if the PC's screen changes). */
         fun onStreamConfig(width: Int, height: Int)
@@ -221,7 +222,8 @@ class StreamClient(
             var first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
             if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
             if (first.type == Protocol.PAIR_COMMIT) {
-                pair(input, o, first.payload, fingerprint)
+                pair(input, o, first.payload.copyOf(32), fingerprint,
+                    needsPassword = first.payload.size == 33 && (first.payload[32].toInt() and 1) == 1)
                 first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
             } else if (known == null) {
                 // An unknown PC must pair; skipping it would let an impostor in.
@@ -282,7 +284,13 @@ class StreamClient(
         listener.onStreamConfig(width, height)
     }
 
-    private fun pair(input: DataInputStream, o: DataOutputStream, commitment: ByteArray, fingerprint: String) {
+    private fun pair(
+        input: DataInputStream,
+        o: DataOutputStream,
+        commitment: ByteArray,
+        fingerprint: String,
+        needsPassword: Boolean,
+    ) {
         val phoneNonce = Pairing.nonce()
         synchronized(o) {
             Protocol.write(o, Protocol.PAIR_NONCE, phoneNonce)
@@ -301,12 +309,23 @@ class StreamClient(
         // this phone from another device on the network asking at the same
         // moment if the person compares the codes; without a code on the
         // phone they would accept the PC's prompt blindly.
-        val ok = listener.confirmPairing(code, previous != null && previous != fingerprint)
+        val answer = listener.confirmPairing(code, previous != null && previous != fingerprint, needsPassword)
+        val ok = answer != null
+        val confirm = if (ok && needsPassword) {
+            // Proves we know the password without sending it (see Pairing.passwordProof).
+            byteArrayOf(1) + Pairing.passwordProof(answer!!, fpBytes, reveal.payload, phoneNonce)
+        } else {
+            byteArrayOf(if (ok) 1 else 0)
+        }
         synchronized(o) {
-            Protocol.write(o, Protocol.PAIR_CONFIRM, byteArrayOf(if (ok) 1 else 0))
+            Protocol.write(o, Protocol.PAIR_CONFIRM, confirm)
             o.flush()
         }
         val result = Protocol.read(input) ?: throw java.io.EOFException("PC closed the connection")
+        if (result.type == Protocol.ERROR) {
+            val reason = String(result.payload, Charsets.UTF_8)
+            throw if (ok) SetupException(reason) else SetupException("Pairing cancelled.")
+        }
         if (result.type != Protocol.PAIR_RESULT) throw java.io.IOException("unexpected pairing message ${result.type}")
         val r = JSONObject(String(result.payload, Charsets.UTF_8))
         if (!ok) throw SetupException("Pairing cancelled.")

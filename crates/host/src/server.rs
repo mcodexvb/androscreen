@@ -137,7 +137,8 @@ fn serve(
         return Err(e);
     }
     guard.set_timeout(Some(PAIRING_TIMEOUT));
-    let device = authorize(&hello, &mut reader, &mut writer, host, ctl)?;
+    let password = args.pair_password.as_deref().filter(|p| !p.is_empty());
+    let device = authorize(&hello, &mut reader, &mut writer, host, ctl, password)?;
     *device_out = Some(device.clone());
     log::info!(
         "device: {device} ({}x{} @ {} dpi)",
@@ -302,6 +303,7 @@ fn authorize<R: Read, W: Write>(
     writer: &mut W,
     host: &Host,
     ctl: &Control,
+    password: Option<&str>,
 ) -> Result<String> {
     if let Some(name) = hello.token.as_deref().and_then(|t| host.paired.check(t)) {
         if !hello.pair {
@@ -312,15 +314,30 @@ fn authorize<R: Read, W: Write>(
         "\"{}\" is not paired yet; starting pairing",
         hello.device_name
     );
-    ctl.emit(Event::Pairing {
-        device: hello.device_name.clone(),
-    });
+    if password.is_some() && password_locked() {
+        send_error(
+            writer,
+            "Too many wrong passwords. Try again in a few minutes.",
+        );
+        bail!("pairing refused: too many wrong passwords recently");
+    }
+    if password.is_none() {
+        // With a password, the PC is asked only once the phone has proved it.
+        ctl.emit(Event::Pairing {
+            device: hello.device_name.clone(),
+        });
+    }
 
     let mut host_nonce = [0u8; 32];
     getrandom::fill(&mut host_nonce).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    let commitment = pairing::commitment(&host_nonce);
     write_message(
         writer,
-        &Message::PairCommit(pairing::commitment(&host_nonce)),
+        &if password.is_some() {
+            Message::PairCommitPassword(commitment)
+        } else {
+            Message::PairCommit(commitment)
+        },
     )?;
     writer.flush()?;
     let phone_nonce = match read_message(reader)? {
@@ -335,10 +352,12 @@ fn authorize<R: Read, W: Write>(
         &phone_nonce,
     ));
 
-    // Ask at the PC while the phone's user confirms on their side.
+    // Ask at the PC while the phone's user confirms on their side; with a
+    // password, only after the phone has proved it knows it, so strangers
+    // can't make the PC pop up prompts.
     let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, host_answer) = mpsc::channel();
-    {
+    let ask_pc = || {
+        let (tx, rx) = mpsc::channel();
         let (approver, name, code, cancel) = (
             host.approver.clone(),
             hello.device_name.clone(),
@@ -348,7 +367,9 @@ fn authorize<R: Read, W: Write>(
         std::thread::spawn(move || {
             let _ = tx.send(approver.approve(&name, &code, PAIRING_TIMEOUT, &cancel));
         });
-    }
+        rx
+    };
+    let mut host_answer = password.is_none().then(ask_pc);
     let reject = |writer: &mut W| -> Result<()> {
         write_message(
             writer,
@@ -360,8 +381,9 @@ fn authorize<R: Read, W: Write>(
         )?;
         Ok(writer.flush()?)
     };
-    let phone_ok = match read_message(reader) {
-        Ok(Some(Message::PairConfirm(ok))) => ok,
+    let (phone_ok, proof) = match read_message(reader) {
+        Ok(Some(Message::PairConfirm(ok))) => (ok, None),
+        Ok(Some(Message::PairConfirmPassword(p))) => (true, Some(p)),
         other => {
             cancel.store(true, Ordering::SeqCst);
             bail!("pairing: phone went away ({other:?})");
@@ -372,7 +394,30 @@ fn authorize<R: Read, W: Write>(
         reject(writer)?;
         bail!("pairing declined on the phone");
     }
-    let pc_ok = host_answer.recv().unwrap_or(false);
+    if let Some(password) = password {
+        let fp = &host.identity.fingerprint;
+        let expected = pairing::password_proof(
+            &pairing::password_key(password, fp),
+            fp,
+            &host_nonce,
+            &phone_nonce,
+        );
+        if !proof.is_some_and(|p| pairing::same(&p, &expected)) {
+            record_wrong_password();
+            send_error(
+                writer,
+                "Wrong PC password. It is set in AndroScreen on the PC, under Connection.",
+            );
+            bail!("pairing refused: wrong or missing password");
+        }
+        ctl.emit(Event::Pairing {
+            device: hello.device_name.clone(),
+        });
+        host_answer = Some(ask_pc());
+    }
+    let pc_ok = host_answer
+        .take()
+        .is_some_and(|rx| rx.recv().unwrap_or(false));
     if !pc_ok {
         reject(writer)?;
         bail!("pairing declined on the PC");
@@ -389,6 +434,23 @@ fn authorize<R: Read, W: Write>(
     writer.flush()?;
     log::info!("paired with \"{}\"", hello.device_name);
     Ok(hello.device_name.clone())
+}
+
+/// Wrong pairing passwords in the last `PASSWORD_WINDOW`. After
+/// `MAX_WRONG_PASSWORDS`, pairing is refused until the oldest ages out, so
+/// a password can't be guessed by trying many.
+static WRONG_PASSWORDS: std::sync::Mutex<Vec<Instant>> = std::sync::Mutex::new(Vec::new());
+const MAX_WRONG_PASSWORDS: usize = 5;
+const PASSWORD_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+fn password_locked() -> bool {
+    let mut w = WRONG_PASSWORDS.lock().unwrap();
+    w.retain(|t| t.elapsed() < PASSWORD_WINDOW);
+    w.len() >= MAX_WRONG_PASSWORDS
+}
+
+fn record_wrong_password() {
+    WRONG_PASSWORDS.lock().unwrap().push(Instant::now());
 }
 
 /// Best effort: tells the phone why the PC is ending the session.
@@ -750,4 +812,107 @@ fn stream_loop<W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approve::Approver;
+    use crate::service::Observer;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    struct Yes;
+    impl Approver for Yes {
+        fn approve(&self, _: &str, _: &str, _: Duration, _: &AtomicBool) -> bool {
+            true
+        }
+    }
+    struct Quiet;
+    impl Observer for Quiet {
+        fn event(&self, _: Event) {}
+    }
+
+    /// Runs `authorize` against a scripted phone that answers with `password`.
+    fn pair_with(pc_password: &str, phone_password: &str) -> (Result<String>, Message) {
+        let dir = std::env::temp_dir().join(format!(
+            "androscreen-pw-{}-{}",
+            std::process::id(),
+            phone_password
+        ));
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let fp = identity.fingerprint;
+        let host = Host {
+            tls: crate::tls::server_config(&identity).unwrap(),
+            identity,
+            paired: Arc::new(PairedDevices::load(&dir).unwrap()),
+            approver: Arc::new(Yes),
+        };
+        let ctl = Control {
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(None),
+            observer: Arc::new(Quiet),
+            outbox: Mutex::new(Vec::new()),
+            streaming: AtomicBool::new(false),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phone_password = phone_password.to_string();
+        let phone = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let commit = match read_message(&mut s).unwrap() {
+                Some(Message::PairCommitPassword(c)) => c,
+                other => panic!("expected a password commit, got {other:?}"),
+            };
+            let np = [7u8; 32];
+            write_message(&mut s, &Message::PairNonce(np)).unwrap();
+            let nh = match read_message(&mut s).unwrap() {
+                Some(Message::PairReveal(n)) => n,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(pairing::commitment(&nh), commit);
+            let key = pairing::password_key(&phone_password, &fp);
+            let proof = pairing::password_proof(&key, &fp, &nh, &np);
+            write_message(&mut s, &Message::PairConfirmPassword(proof)).unwrap();
+            read_message(&mut s).unwrap().unwrap()
+        });
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut reader = sock.try_clone().unwrap();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device_name: "Tab".into(),
+            screen_width: 100,
+            screen_height: 100,
+            density_dpi: 160,
+            token: None,
+            pair: true,
+            max_bitrate_kbps: None,
+            max_fps: None,
+        };
+        let r = authorize(
+            &hello,
+            &mut reader,
+            &mut sock,
+            &host,
+            &ctl,
+            Some(pc_password),
+        );
+        let answer = phone.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        (r, answer)
+    }
+
+    #[test]
+    fn pairing_password_is_checked() {
+        let (r, answer) = pair_with("open sesame", "open sesame");
+        assert_eq!(r.unwrap(), "Tab");
+        assert!(matches!(
+            answer,
+            Message::PairResult(PairResult { accepted: true, .. })
+        ));
+
+        let (r, answer) = pair_with("open sesame", "guess");
+        assert!(r.is_err());
+        assert!(matches!(answer, Message::Error(e) if e.contains("Wrong PC password")));
+    }
 }

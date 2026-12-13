@@ -94,6 +94,12 @@ can't make the two codes match (a commit-then-reveal exchange; see
 `crates/protocol/src/pairing.rs`). The PC stores only a hash of each phone's
 access token, in `%APPDATA%\AndroScreen`.
 
+Optionally, set a pairing password (desktop app: Connection page; command
+line: `--pair-password` or `ANDROSCREEN_PAIR_PASSWORD`). A new phone must then
+type it as well; the phone proves it knows the password without sending it,
+and the PC only shows its pairing prompt after a correct password. After 5
+wrong passwords in 10 minutes, pairing is refused for a while.
+
 ```
 androscreen --list-paired     show paired phones
 androscreen --forget-paired   unpair all phones

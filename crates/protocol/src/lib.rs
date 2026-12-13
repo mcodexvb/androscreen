@@ -620,6 +620,12 @@ pub enum Message {
     PairNonce([u8; 32]),
     PairReveal([u8; 32]),
     PairConfirm(bool),
+    /// Like `PairCommit`, and the PC asks for its pairing password
+    /// (wire: `PAIR_COMMIT` with a 33rd byte, bit 0 set).
+    PairCommitPassword([u8; 32]),
+    /// The phone accepts and proves it knows the PC's password
+    /// (wire: `PAIR_CONFIRM` = 1 followed by `pairing::password_proof`).
+    PairConfirmPassword([u8; 32]),
     PairResult(PairResult),
     VideoPause(bool),
     Mouse(MouseEvent),
@@ -664,6 +670,8 @@ impl Message {
             Message::PairNonce(b) => (PAIR_NONCE, b.to_vec()),
             Message::PairReveal(b) => (PAIR_REVEAL, b.to_vec()),
             Message::PairConfirm(ok) => (PAIR_CONFIRM, vec![*ok as u8]),
+            Message::PairCommitPassword(b) => (PAIR_COMMIT, [&b[..], &[1]].concat()),
+            Message::PairConfirmPassword(proof) => (PAIR_CONFIRM, [&[1], &proof[..]].concat()),
             Message::PairResult(r) => (
                 PAIR_RESULT,
                 serde_json::to_vec(r).map_err(io::Error::other)?,
@@ -714,9 +722,16 @@ impl Message {
             PING => Message::Ping(u64_payload(payload)?),
             PONG => Message::Pong(u64_payload(payload)?),
             REQUEST_KEYFRAME => Message::RequestKeyframe,
+            PAIR_COMMIT if payload.len() == 33 && payload[32] & 1 == 1 => {
+                Message::PairCommitPassword(bytes32(&payload[..32])?)
+            }
+            PAIR_COMMIT if payload.len() == 33 => Message::PairCommit(bytes32(&payload[..32])?),
             PAIR_COMMIT => Message::PairCommit(bytes32(payload)?),
             PAIR_NONCE => Message::PairNonce(bytes32(payload)?),
             PAIR_REVEAL => Message::PairReveal(bytes32(payload)?),
+            PAIR_CONFIRM if payload.len() == 33 && payload[0] == 1 => {
+                Message::PairConfirmPassword(bytes32(&payload[1..])?)
+            }
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
             VIDEO_PAUSE => Message::VideoPause(payload.first().copied().unwrap_or(0) == 1),
@@ -900,6 +915,8 @@ mod tests {
         roundtrip(Message::PairNonce([2; 32]));
         roundtrip(Message::PairReveal([3; 32]));
         roundtrip(Message::PairConfirm(true));
+        roundtrip(Message::PairCommitPassword([4; 32]));
+        roundtrip(Message::PairConfirmPassword([5; 32]));
         roundtrip(Message::PairResult(PairResult {
             accepted: true,
             token: Some("cd".into()),

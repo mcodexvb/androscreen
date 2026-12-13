@@ -98,6 +98,7 @@ function render() {
   $("usb").checked = s.settings.usb;
   set($("adb-path"), (el) => el.value = s.settings.adb_path);
   set($("port"), (el) => el.value = s.settings.port);
+  set($("pair-password"), (el) => el.value = s.settings.pair_password);
   $("autostart").checked = s.autostart;
   $("share-on-launch").checked = s.settings.start_sharing_on_launch;
 
@@ -214,6 +215,7 @@ function wire() {
     if (p >= 1024 && p <= 65535) save({ port: p }); else render();
   };
   $("share-on-launch").onchange = (e) => save({ start_sharing_on_launch: e.target.checked });
+  $("pair-password").onchange = (e) => save({ pair_password: e.target.value });
   $("autostart").onchange = async (e) => {
     try { await invoke("set_autostart", { on: e.target.checked }); }
     catch (err) { alert("Could not change this: " + err); }
