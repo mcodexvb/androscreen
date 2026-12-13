@@ -6,10 +6,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND};
+use windows::Win32::Foundation::POINTL;
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY,
-    DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISP_CHANGE_SUCCESSFUL,
-    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
+    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET, CDS_TYPE,
+    CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+    DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+    DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
 
 const PIPE: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
@@ -23,8 +26,12 @@ pub struct VirtualMonitor {
 }
 
 impl VirtualMonitor {
-    /// Creates (or reuses) a VDD monitor and sets it to `width`x`height`.
-    /// With `keep`, the monitor stays after the session ends.
+    /// Creates (or reuses) a VDD monitor, makes sure it extends the desktop,
+    /// and sets it to `width`x`height`. With `keep`, the monitor stays after
+    /// the session ends.
+    ///
+    /// Only displays driven by the Virtual Display Driver are ever touched;
+    /// the PC's own monitors keep their modes.
     pub fn create(width: u32, height: u32, keep: bool) -> Result<Self> {
         let settings = settings_path();
         if !settings.exists() {
@@ -34,16 +41,33 @@ impl VirtualMonitor {
                 settings.display()
             );
         }
-        ensure_resolution(&settings, width, height);
+        let settings_changed = ensure_resolution(&settings, width, height);
 
-        // SETDISPLAYCOUNT also makes the driver reload its settings.
-        send_command("SETDISPLAYCOUNT 1")?;
-        let device_name = wait_for_monitor(Duration::from_secs(15))?;
-        log::info!("virtual monitor {device_name} is up");
-        set_mode(&device_name, width, height)?;
+        // SETDISPLAYCOUNT restarts the driver, which also makes it reload its
+        // settings. Skip it when the monitor is already there and nothing changed,
+        // so an existing setup isn't disturbed.
+        if settings_changed || find_vdd_adapter().is_none() {
+            send_command("SETDISPLAYCOUNT 1")?;
+            // The old monitor (if any) disappears and comes back; don't pick it
+            // up before the restart.
+            std::thread::sleep(Duration::from_millis(2000));
+        }
+        let adapter = wait_for_adapter(Duration::from_secs(15))?;
+        log::info!(
+            "virtual monitor found: {} ({})",
+            adapter.name,
+            adapter.description
+        );
+        if !adapter.attached {
+            attach(&adapter.name, width, height)?;
+        }
+        set_mode(&adapter.name, width, height)?;
         // Give Windows a moment to finish the mode switch before capturing.
         std::thread::sleep(Duration::from_millis(800));
-        Ok(Self { device_name, keep })
+        Ok(Self {
+            device_name: adapter.name,
+            keep,
+        })
     }
 
     pub fn device_name(&self) -> &str {
@@ -69,28 +93,37 @@ fn settings_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SETTINGS))
 }
 
-/// Adds the phone's resolution to VDD's list if needed. Writing there needs
-/// administrator rights; without them we fall back to the closest mode VDD
+/// Adds the phone's resolution to VDD's list if needed. Returns true if the
+/// file changed. If it can't be written we fall back to the closest mode VDD
 /// already offers.
-fn ensure_resolution(path: &PathBuf, width: u32, height: u32) {
+fn ensure_resolution(path: &PathBuf, width: u32, height: u32) -> bool {
     let xml = match std::fs::read_to_string(path) {
         Ok(x) => x,
         Err(e) => {
             log::warn!("could not read {}: {e}", path.display());
-            return;
+            return false;
         }
     };
     let Some(updated) = add_resolution(&xml, width, height, 60) else {
-        return;
+        return false;
     };
     match std::fs::write(path, updated) {
-        Ok(()) => log::info!("added {width}x{height} to the virtual display's resolutions"),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => log::warn!(
-            "can't add {width}x{height} to {} without administrator rights; using the closest \
-             available size instead. Run AndroScreen once as administrator to get an exact fit.",
-            path.display()
-        ),
-        Err(e) => log::warn!("could not update {}: {e}", path.display()),
+        Ok(()) => {
+            log::info!("added {width}x{height} to the virtual display's resolutions");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            log::warn!(
+                "can't add {width}x{height} to {} without administrator rights; using the closest \
+                 available size instead. Run AndroScreen once as administrator to get an exact fit.",
+                path.display()
+            );
+            false
+        }
+        Err(e) => {
+            log::warn!("could not update {}: {e}", path.display());
+            false
+        }
     }
 }
 
@@ -112,8 +145,18 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..end])
 }
 
-/// Finds an active display whose monitor is a VDD monitor.
-fn find_vdd_display() -> Option<String> {
+/// A display source (`\\.\DISPLAYn`) and the monitors Windows lists on it.
+#[derive(Debug, Clone)]
+struct Adapter {
+    name: String,
+    description: String,
+    attached: bool,
+    primary: bool,
+    monitor_ids: Vec<String>,
+}
+
+fn list_adapters() -> Vec<Adapter> {
+    let mut out = Vec::new();
     unsafe {
         let mut i = 0;
         loop {
@@ -122,40 +165,171 @@ fn find_vdd_display() -> Option<String> {
                 ..Default::default()
             };
             if !EnumDisplayDevicesW(PCWSTR::null(), i, &mut adapter, 0).as_bool() {
-                return None;
+                break;
             }
             i += 1;
-            if (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0 {
-                continue;
+            let mut monitor_ids = Vec::new();
+            let mut j = 0;
+            loop {
+                let mut monitor = DISPLAY_DEVICEW {
+                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !EnumDisplayDevicesW(PCWSTR(adapter.DeviceName.as_ptr()), j, &mut monitor, 0)
+                    .as_bool()
+                {
+                    break;
+                }
+                j += 1;
+                monitor_ids.push(wide_to_string(&monitor.DeviceID));
             }
-            let mut monitor = DISPLAY_DEVICEW {
-                cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            if EnumDisplayDevicesW(PCWSTR(adapter.DeviceName.as_ptr()), 0, &mut monitor, 0)
-                .as_bool()
-                && wide_to_string(&monitor.DeviceID).contains(MONITOR_ID)
-            {
-                return Some(wide_to_string(&adapter.DeviceName));
-            }
+            out.push(Adapter {
+                name: wide_to_string(&adapter.DeviceName),
+                description: wide_to_string(&adapter.DeviceString),
+                attached: (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 != 0,
+                primary: (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0,
+                monitor_ids,
+            });
         }
     }
+    out
 }
 
-fn wait_for_monitor(timeout: Duration) -> Result<String> {
+/// True only for a display source that belongs to the Virtual Display
+/// Driver: never the primary display, never one that also drives a real
+/// monitor (as happens when Windows duplicates the screen).
+fn is_vdd_adapter(a: &Adapter) -> bool {
+    let is_vdd_monitor = |id: &String| id.to_ascii_uppercase().contains(MONITOR_ID);
+    let vdd_description = a
+        .description
+        .to_ascii_lowercase()
+        .contains("virtual display");
+    !a.primary
+        && a.monitor_ids.iter().all(is_vdd_monitor)
+        && (vdd_description || a.monitor_ids.iter().any(is_vdd_monitor))
+}
+
+fn find_vdd_adapter() -> Option<Adapter> {
+    let adapters = list_adapters();
+    for a in &adapters {
+        log::debug!(
+            "display {} \"{}\" attached={} primary={} monitors={:?}",
+            a.name,
+            a.description,
+            a.attached,
+            a.primary,
+            a.monitor_ids
+        );
+    }
+    // Prefer one that already shows a monitor.
+    adapters
+        .iter()
+        .filter(|a| is_vdd_adapter(a) && !a.monitor_ids.is_empty())
+        .min_by_key(|a| !a.attached)
+        .cloned()
+}
+
+fn wait_for_adapter(timeout: Duration) -> Result<Adapter> {
     let start = Instant::now();
     loop {
-        if let Some(name) = find_vdd_display() {
-            return Ok(name);
+        if let Some(a) = find_vdd_adapter() {
+            return Ok(a);
         }
         if start.elapsed() > timeout {
             bail!(
-                "the virtual monitor did not appear within {}s",
+                "the virtual monitor did not appear within {}s (check that \"Virtual Display \
+                 Driver\" is enabled in Device Manager)",
                 timeout.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Right edge of the current desktop, from the displays attached to it.
+fn desktop_right_edge() -> i32 {
+    let mut right = 0;
+    for a in list_adapters().iter().filter(|a| a.attached) {
+        if let Some(dm) = current_mode(&a.name) {
+            let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+            right = right.max(pos.x + dm.dmPelsWidth as i32);
+        }
+    }
+    right
+}
+
+fn current_mode(device: &str) -> Option<DEVMODEW> {
+    let name = wide(device);
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }
+        .as_bool()
+        .then_some(dm)
+}
+
+/// Adds the virtual monitor to the desktop, to the right of the existing
+/// screens ("Extend these displays"), touching no other display.
+fn attach(device: &str, width: u32, height: u32) -> Result<()> {
+    let x = desktop_right_edge();
+    log::info!("attaching the virtual monitor {device} to the desktop at x={x}");
+    let name = wide(device);
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        dmFields: DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+        dmPelsWidth: width,
+        dmPelsHeight: height,
+        ..Default::default()
+    };
+    dm.Anonymous1.Anonymous2.dmPosition = POINTL { x, y: 0 };
+    let staged = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR(name.as_ptr()),
+            Some(&dm),
+            None,
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        )
+    };
+    if staged == DISP_CHANGE_SUCCESSFUL {
+        // Apply the staged change (only the virtual monitor's entry changed).
+        unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+    } else {
+        log::debug!("staging the virtual monitor failed (code {})", staged.0);
+    }
+    if wait_attached(device, Duration::from_secs(5)) {
+        return Ok(());
+    }
+    // Some setups only accept a whole-topology change. EXTEND keeps every
+    // screen's own mode and just stops any duplication.
+    log::info!("asking Windows to extend the desktop onto the virtual monitor");
+    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if r != 0 {
+        log::debug!("SetDisplayConfig(EXTEND) returned {r}");
+    }
+    if wait_attached(device, Duration::from_secs(5)) {
+        return Ok(());
+    }
+    bail!(
+        "Windows did not add the virtual monitor to the desktop. Open Settings > System > \
+         Display, pick the extra display and choose \"Extend desktop to this display\", then \
+         connect again"
+    )
+}
+
+fn wait_attached(device: &str, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if list_adapters()
+            .iter()
+            .any(|a| a.name == device && a.attached && is_vdd_adapter(a))
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -165,6 +339,13 @@ fn wide(s: &str) -> Vec<u16> {
 /// Sets the exact size if offered, otherwise the largest mode that fits the
 /// phone, preferring the phone's aspect ratio.
 fn set_mode(device: &str, width: u32, height: u32) -> Result<()> {
+    // Never change the mode of a real monitor.
+    if !list_adapters()
+        .iter()
+        .any(|a| a.name == device && is_vdd_adapter(a))
+    {
+        bail!("refusing to change {device}: it is not a Virtual Display Driver monitor");
+    }
     let name = wide(device);
     let mut modes = Vec::new();
     unsafe {
@@ -251,7 +432,49 @@ fn pick_mode(modes: &[(u32, u32, u32)], width: u32, height: u32) -> Option<(u32,
 
 #[cfg(test)]
 mod tests {
-    use super::pick_mode;
+    use super::{is_vdd_adapter, pick_mode, Adapter};
+
+    fn adapter(desc: &str, primary: bool, monitors: &[&str]) -> Adapter {
+        Adapter {
+            name: r"\\.\DISPLAY1".into(),
+            description: desc.into(),
+            attached: true,
+            primary,
+            monitor_ids: monitors.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn only_virtual_display_sources_are_picked() {
+        let vdd = r"MONITOR\MTT1337\{4d36e96e}\0001";
+        let laptop = r"MONITOR\BOE0B7A\{4d36e96e}\0000";
+        assert!(is_vdd_adapter(&adapter(
+            "Virtual Display Driver",
+            false,
+            &[vdd]
+        )));
+        // The laptop panel, even while it duplicates onto the virtual monitor.
+        assert!(!is_vdd_adapter(&adapter(
+            "AMD Radeon(TM) Graphics",
+            true,
+            &[vdd, laptop]
+        )));
+        assert!(!is_vdd_adapter(&adapter(
+            "AMD Radeon(TM) Graphics",
+            true,
+            &[vdd]
+        )));
+        assert!(!is_vdd_adapter(&adapter(
+            "AMD Radeon(TM) Graphics",
+            false,
+            &[laptop]
+        )));
+        assert!(!is_vdd_adapter(&adapter(
+            "AMD Radeon(TM) Graphics",
+            false,
+            &[]
+        )));
+    }
 
     #[test]
     fn picks_exact_or_best_fit() {
