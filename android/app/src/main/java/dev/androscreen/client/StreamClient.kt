@@ -22,10 +22,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 class StreamClient(
     private val host: String,
     private val port: Int,
-    private val hello: ByteArray,
+    private val helloInfo: Protocol.HelloInfo,
+    private val paired: PairedHosts,
     private val listener: Listener,
 ) {
     interface Listener {
+        /**
+         * First connection to this PC: show [code] and return true only if the
+         * user confirms the PC shows the same code. Blocks until answered.
+         * [identityChanged] means a different PC used to answer at this address.
+         */
+        fun confirmPairing(code: String, identityChanged: Boolean): Boolean
+        fun onPaired(hostName: String)
         /** The host told us the video size; size the surface to match. */
         fun onStreamConfig(width: Int, height: Int)
         /** The decoder needs an output surface now. Called after onStreamConfig. */
@@ -35,7 +43,7 @@ class StreamClient(
     }
 
     private val running = AtomicBoolean(false)
-    private var socket: Socket? = null
+    private var socket: java.net.Socket? = null
     private var out: DataOutputStream? = null
     private val sender = Executors.newSingleThreadExecutor()
     private var codec: MediaCodec? = null
@@ -77,19 +85,29 @@ class StreamClient(
     private fun run() {
         var error: Throwable? = null
         try {
-            val s = Socket()
+            val raw = Socket()
+            raw.tcpNoDelay = true
+            raw.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            val s = Tls.wrap(raw, host, port)
             socket = s
-            s.tcpNoDelay = true
-            s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
-            val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
+            val fingerprint = Pairing.hex(Tls.peerFingerprint(s))
+            val known = paired.get(fingerprint)
+            val input = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))
+            val o = DataOutputStream(BufferedOutputStream(s.outputStream))
             out = o
             synchronized(o) {
-                Protocol.write(o, Protocol.HELLO, hello)
+                Protocol.write(o, Protocol.HELLO, Protocol.hello(helloInfo, known?.token, known == null))
                 o.flush()
             }
 
-            val first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
+            var first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
+            if (first.type == Protocol.PAIR_COMMIT) {
+                pair(input, o, first.payload, fingerprint)
+                first = Protocol.read(input) ?: throw java.io.EOFException("host closed the connection")
+            } else if (known == null) {
+                // An unknown PC must pair; skipping it would let an impostor in.
+                throw java.io.IOException("this PC skipped pairing; refusing to connect")
+            }
             if (first.type != Protocol.STREAM_CONFIG) throw java.io.IOException("expected stream config, got ${first.type}")
             val cfg = JSONObject(String(first.payload, Charsets.UTF_8))
             val version = cfg.getInt("protocol_version")
@@ -132,6 +150,35 @@ class StreamClient(
             sender.shutdownNow()
             listener.onDisconnected(error)
         }
+    }
+
+    private fun pair(input: DataInputStream, o: DataOutputStream, commitment: ByteArray, fingerprint: String) {
+        val phoneNonce = Pairing.nonce()
+        synchronized(o) {
+            Protocol.write(o, Protocol.PAIR_NONCE, phoneNonce)
+            o.flush()
+        }
+        val reveal = Protocol.read(input) ?: throw java.io.EOFException("PC closed the connection")
+        if (reveal.type != Protocol.PAIR_REVEAL) throw java.io.IOException("unexpected pairing message ${reveal.type}")
+        if (!Pairing.sha256(reveal.payload).contentEquals(commitment)) {
+            throw java.io.IOException("pairing check failed; someone may be interfering with the connection")
+        }
+        val fpBytes = fingerprint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val code = Pairing.format(Pairing.code(fpBytes, reveal.payload, phoneNonce))
+        val previous = paired.fingerprintAt(host)
+        val ok = listener.confirmPairing(code, previous != null && previous != fingerprint)
+        synchronized(o) {
+            Protocol.write(o, Protocol.PAIR_CONFIRM, byteArrayOf(if (ok) 1 else 0))
+            o.flush()
+        }
+        val result = Protocol.read(input) ?: throw java.io.EOFException("PC closed the connection")
+        if (result.type != Protocol.PAIR_RESULT) throw java.io.IOException("unexpected pairing message ${result.type}")
+        val r = JSONObject(String(result.payload, Charsets.UTF_8))
+        if (!ok) throw java.io.IOException("pairing cancelled")
+        if (!r.getBoolean("accepted")) throw java.io.IOException("the PC declined pairing")
+        val hostName = r.optString("host_name", host)
+        paired.put(PairedHosts.Host(fingerprint, hostName, r.getString("token"), host))
+        listener.onPaired(hostName)
     }
 
     private fun createDecoder(width: Int, height: Int, surface: Surface): MediaCodec {

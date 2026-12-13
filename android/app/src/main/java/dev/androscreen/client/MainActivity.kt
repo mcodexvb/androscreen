@@ -40,6 +40,9 @@ class MainActivity : Activity(), StreamClient.Listener {
     private lateinit var stats: TextView
 
     private var client: StreamClient? = null
+    private lateinit var pcList: LinearLayout
+    private lateinit var panelScroll: android.widget.ScrollView
+    private val paired by lazy { PairedHosts(this) }
     @Volatile private var surface: Surface? = null
     private var surfaceReady = CountDownLatch(1)
     private var videoWidth = 0
@@ -50,6 +53,7 @@ class MainActivity : Activity(), StreamClient.Listener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
         setContentView(root)
+        scan()
     }
 
     private fun buildUi() {
@@ -93,10 +97,20 @@ class MainActivity : Activity(), StreamClient.Listener {
             setTextColor(Color.WHITE)
         })
         panel.addView(TextView(this).apply {
-            text = "USB: run \"androscreen --adb\" on the PC and keep 127.0.0.1.\n" +
-                "Wi-Fi: run \"androscreen --bind 0.0.0.0\" and enter the PC's IP."
+            text = "PCs on this Wi-Fi:"
             setTextColor(Color.LTGRAY)
-            setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        })
+        pcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(pcList)
+        panel.addView(Button(this).apply {
+            text = "Search again"
+            setOnClickListener { scan() }
+        })
+        panel.addView(TextView(this).apply {
+            text = "Or type an address (USB with \"androscreen --adb\": 127.0.0.1):"
+            setTextColor(Color.LTGRAY)
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
         })
         hostField = EditText(this).apply {
             setText(prefs.getString("host", "127.0.0.1"))
@@ -111,7 +125,8 @@ class MainActivity : Activity(), StreamClient.Listener {
             text = "Connect"
             setOnClickListener {
                 prefs.edit().putString("host", hostField.text.toString().trim()).apply()
-                connect()
+                val (h, p) = parseAddress(hostField.text.toString())
+                connect(h, p)
             }
         })
         status = TextView(this).apply {
@@ -119,18 +134,72 @@ class MainActivity : Activity(), StreamClient.Listener {
             setPadding(0, (8 * dp).toInt(), 0, 0)
         }
         panel.addView(status)
-        root.addView(panel, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        panelScroll = android.widget.ScrollView(this).apply { addView(panel) }
+        root.addView(panelScroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
     }
 
-    private fun connect() {
-        val (host, port) = parseAddress(hostField.text.toString())
+    private fun connect(host: String, port: Int) {
+        if (client != null) return
         val size = screenSize()
-        val hello = Protocol.hello(
+        val info = Protocol.HelloInfo(
             "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi)
         status.text = "Connecting to $host:$port…"
         surfaceReady = CountDownLatch(1)
-        client = StreamClient(host, port, hello, this).also { it.start() }
+        client = StreamClient(host, port, info, paired, this).also { it.start() }
+    }
+
+    /** Looks for PCs on the network and lists them as buttons. */
+    private fun scan() {
+        pcList.removeAllViews()
+        pcList.addView(TextView(this).apply { text = "Searching…"; setTextColor(Color.GRAY) })
+        Thread {
+            val found = try { Discovery.scan() } catch (e: Exception) { emptyList() }
+            runOnUiThread { showFound(found) }
+        }.start()
+    }
+
+    private fun showFound(found: List<Discovery.Found>) {
+        pcList.removeAllViews()
+        if (found.isEmpty()) {
+            pcList.addView(TextView(this).apply {
+                text = "None found. Is AndroScreen running on the PC, on the same Wi-Fi?"
+                setTextColor(Color.GRAY)
+            })
+            return
+        }
+        for (f in found) {
+            val isPaired = paired.get(f.fingerprint) != null
+            pcList.addView(Button(this).apply {
+                text = if (isPaired) "${f.name}  ·  paired" else "${f.name}  ·  new"
+                setOnClickListener { connect(f.address, f.port) }
+            })
+        }
+    }
+
+    // --- pairing (called on the client's thread) ---
+
+    override fun confirmPairing(code: String, identityChanged: Boolean): Boolean {
+        val answer = java.util.concurrent.SynchronousQueue<Boolean>()
+        runOnUiThread {
+            val warning = if (identityChanged) {
+                "\n\nWarning: a different PC used to answer at this address. Only continue if you reinstalled AndroScreen on it."
+            } else ""
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Pair with this PC?")
+                .setMessage("Check that the PC shows the same code:\n\n$code$warning")
+                .setCancelable(false)
+                .setPositiveButton("Codes match") { _, _ -> answer.offer(true) }
+                .setNegativeButton("Cancel") { _, _ -> answer.offer(false) }
+                .show()
+                .findViewById<TextView>(android.R.id.message)?.textSize = 22f
+            status.text = "Confirm the code on both the tablet and the PC"
+        }
+        return answer.poll(130, TimeUnit.SECONDS) ?: false
+    }
+
+    override fun onPaired(hostName: String) {
+        runOnUiThread { status.text = "Paired with $hostName" }
     }
 
     private fun disconnect() {
@@ -168,7 +237,7 @@ class MainActivity : Activity(), StreamClient.Listener {
         runOnUiThread {
             videoWidth = width
             videoHeight = height
-            panel.visibility = View.GONE
+            panelScroll.visibility = View.GONE
             enterImmersive()
             layoutSurface()
             surfaceView.visibility = View.VISIBLE
@@ -189,7 +258,7 @@ class MainActivity : Activity(), StreamClient.Listener {
             client = null
             surfaceView.visibility = View.GONE
             stats.text = ""
-            panel.visibility = View.VISIBLE
+            panelScroll.visibility = View.VISIBLE
             status.text = if (error != null) "Disconnected: ${error.message ?: error.javaClass.simpleName}" else "Disconnected"
         }
     }
