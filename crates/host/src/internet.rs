@@ -30,6 +30,10 @@ pub fn is_local(ip: IpAddr) -> bool {
             a.is_private()
                 || a.is_loopback()
                 || a.is_link_local()
+                // 100.64/10 counts as local on purpose, so tablets can pair over
+                // Tailscale. On a carrier-grade NAT it also covers other
+                // customers of the same carrier; pairing there still needs
+                // approval at the PC and matching codes.
                 || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64)
         }
         IpAddr::V6(a) => {
@@ -38,6 +42,107 @@ pub fn is_local(ip: IpAddr) -> bool {
                 || (a.segments()[0] & 0xffc0) == 0xfe80
         }
     }
+}
+
+/// Whether a connection from `ip` counts as local. With internet access on,
+/// the router's own address doesn't: hairpin NAT, and routers that rewrite
+/// forwarded connections to come from their LAN address, make internet
+/// peers look like the router.
+pub fn is_local_peer(ip: IpAddr, internet: bool) -> bool {
+    let ip = ip.to_canonical();
+    is_local(ip) && !(internet && gateways().contains(&ip))
+}
+
+/// This PC's default gateways (IPv4 and IPv6).
+pub fn gateways() -> Vec<IpAddr> {
+    #[cfg(windows)]
+    {
+        windows_gateways()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut v = std::fs::read_to_string("/proc/net/route")
+            .map(|t| parse_proc_route(&t))
+            .unwrap_or_default();
+        v.extend(
+            std::fs::read_to_string("/proc/net/ipv6_route")
+                .map(|t| parse_proc_ipv6_route(&t))
+                .unwrap_or_default(),
+        );
+        v
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn windows_gateways() -> Vec<IpAddr> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+    let mut out = Vec::new();
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: the table is allocated by Windows, read within its NumEntries
+    // and freed with FreeMibTable.
+    unsafe {
+        if GetIpForwardTable2(AF_UNSPEC, &mut table).is_err() || table.is_null() {
+            return out;
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for r in rows {
+            if r.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            let hop = &r.NextHop;
+            let ip = if hop.si_family == AF_INET {
+                IpAddr::V4(Ipv4Addr::from(u32::from_be(hop.Ipv4.sin_addr.S_un.S_addr)))
+            } else if hop.si_family == AF_INET6 {
+                IpAddr::V6(Ipv6Addr::from(hop.Ipv6.sin6_addr.u.Byte))
+            } else {
+                continue;
+            };
+            if !ip.is_unspecified() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        FreeMibTable(table as *const _);
+    }
+    out
+}
+
+/// Gateways of default routes in Linux's /proc/net/route (hex, little-endian).
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_route(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 || f[1] != "00000000" {
+                return None;
+            }
+            let g = u32::from_str_radix(f[2], 16).ok()?;
+            (g != 0).then(|| IpAddr::V4(Ipv4Addr::from(g.swap_bytes())))
+        })
+        .collect()
+}
+
+/// Next hops of default routes (::/0) in Linux's /proc/net/ipv6_route.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_ipv6_route(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 5 || f[0] != "0".repeat(32) || f[1] != "00" {
+                return None;
+            }
+            let v = u128::from_str_radix(f[4], 16).ok()?;
+            (v != 0).then(|| IpAddr::V6(Ipv6Addr::from(v)))
+        })
+        .collect()
 }
 
 /// Global IPv6 addresses of this PC (2000::/3), at most three.
@@ -238,6 +343,37 @@ fn run(port: u16, ctl: &Control) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_routes_are_parsed() {
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                  eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+                  eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
+        assert_eq!(
+            parse_proc_route(v4),
+            vec!["192.168.1.1".parse::<IpAddr>().unwrap()]
+        );
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+                  fe800000000000000000000000000001 00000400 00000000 00000000 00450003 eth0\n\
+                  20010db8000000000000000000000000 40 00000000000000000000000000000000 00 \
+                  00000000000000000000000000000000 00000100 00000000 00000000 00000001 eth0\n";
+        assert_eq!(
+            parse_proc_ipv6_route(v6),
+            vec!["fe80::1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn the_router_is_not_local_with_internet_access() {
+        if let Some(g) = gateways().into_iter().find(|g| is_local(*g)) {
+            assert!(is_local_peer(g, false));
+            assert!(!is_local_peer(g, true));
+        }
+        assert!(
+            is_local_peer("192.0.2.1".parse().unwrap(), false)
+                == is_local("192.0.2.1".parse().unwrap())
+        );
+    }
 
     #[test]
     fn local_ranges() {

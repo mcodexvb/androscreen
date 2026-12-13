@@ -52,9 +52,13 @@ pub fn run(args: &Args, host: Host) -> Result<()> {
 /// Connections handled at once: the streaming session, a tablet waiting for
 /// it to end, and phones logging in or pairing. More are closed right away.
 const MAX_CONNECTIONS: usize = 16;
-/// Connections at once from one address. A stranger opening many
+/// Connections at once from one local address, so a stranger opening many
 /// connections can't crowd out the paired tablet.
 const MAX_PER_ADDRESS: usize = 3;
+/// With internet access on: at most this many of the slots go to peers
+/// outside the local network, one per address, so a botnet can't take them
+/// all and the tablet at home can always get in.
+const MAX_NON_LOCAL: usize = 8;
 /// Largest message accepted before the phone has proved who it is.
 const PRE_AUTH_MAX: usize = 64 * 1024;
 
@@ -81,14 +85,19 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
                 continue;
             };
             {
-                let mut counts = per_address.lock().unwrap();
-                let total: usize = counts.values().sum();
-                let mine = counts.entry(peer.ip()).or_insert(0);
-                if total >= MAX_CONNECTIONS || *mine >= MAX_PER_ADDRESS {
+                let gateways = if args.internet {
+                    crate::internet::gateways()
+                } else {
+                    Vec::new()
+                };
+                let is_local = |ip: IpAddr| {
+                    let ip = ip.to_canonical();
+                    crate::internet::is_local(ip) && !gateways.contains(&ip)
+                };
+                if !admit(&mut per_address.lock().unwrap(), peer.ip(), is_local) {
                     log::warn!("too many connections; closing the one from {peer}");
                     continue;
                 }
-                *mine += 1;
             }
             log::info!("connection from {peer}");
             let (per_address, session) = (&per_address, &session);
@@ -116,6 +125,30 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
         // the stop within a quarter second (see tls::Guard).
     });
     log::info!("host stopped");
+}
+
+/// Takes a connection slot for `ip` if the limits allow it.
+fn admit(
+    counts: &mut HashMap<IpAddr, usize>,
+    ip: IpAddr,
+    is_local: impl Fn(IpAddr) -> bool,
+) -> bool {
+    let total: usize = counts.values().sum();
+    let non_local: usize = counts
+        .iter()
+        .filter(|(ip, _)| !is_local(**ip))
+        .map(|(_, n)| n)
+        .sum();
+    let mine = counts.get(&ip).copied().unwrap_or(0);
+    let ok = if is_local(ip) {
+        total < MAX_CONNECTIONS && mine < MAX_PER_ADDRESS
+    } else {
+        non_local < MAX_NON_LOCAL && mine < 1
+    };
+    if ok {
+        *counts.entry(ip).or_insert(0) += 1;
+    }
+    ok
 }
 
 fn handle(
@@ -181,7 +214,7 @@ fn serve(
     // Tablets reaching the PC from the internet may only log in, never pair.
     let local = stream
         .peer_addr()
-        .map(|a| crate::internet::is_local(a.ip()))
+        .map(|a| crate::internet::is_local_peer(a.ip(), args.internet))
         .unwrap_or(false);
     // A small send buffer: when the network is slow, sending blocks within
     // a fraction of a second instead of seconds of video piling up, and the
@@ -1110,6 +1143,28 @@ mod tests {
         let answer = phone.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
         (r, answer)
+    }
+
+    #[test]
+    fn connection_slots_keep_room_for_local_tablets() {
+        let local = |ip: IpAddr| crate::internet::is_local(ip);
+        let mut c = HashMap::new();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        for _ in 0..MAX_PER_ADDRESS {
+            assert!(admit(&mut c, lan, local));
+        }
+        assert!(!admit(&mut c, lan, local), "per-address limit");
+        let far = |i: u8| -> IpAddr { format!("203.0.113.{i}").parse().unwrap() };
+        assert!(admit(&mut c, far(1), local));
+        assert!(!admit(&mut c, far(1), local), "one per internet address");
+        for i in 2..=MAX_NON_LOCAL as u8 {
+            assert!(admit(&mut c, far(i), local));
+        }
+        assert!(!admit(&mut c, far(99), local), "internet peers capped");
+        assert!(
+            admit(&mut c, "192.168.1.21".parse().unwrap(), local),
+            "a tablet at home still gets in"
+        );
     }
 
     /// A paired tablet with a device key connects; `sign_with_other_key`
