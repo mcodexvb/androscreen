@@ -81,6 +81,7 @@ function render() {
     }
   });
   $("allow-input").checked = s.settings.allow_input;
+  $("share-clipboard").checked = s.settings.share_clipboard;
   $("wifi").checked = s.settings.wifi;
   $("discovery").checked = s.settings.discovery;
   $("discovery").disabled = !s.settings.wifi;
@@ -173,6 +174,13 @@ function wire() {
   $("fps").onchange = (e) => save({ fps: Number(e.target.value) });
   $("bitrate").onchange = (e) => save({ bitrate_kbps: Number(e.target.value) });
   $("allow-input").onchange = (e) => save({ allow_input: e.target.checked });
+  $("share-clipboard").onchange = (e) => save({ share_clipboard: e.target.checked });
+  window.__TAURI__.event.listen("send-result", (e) => text($("send-result"), e.payload));
+  $("send-files").onclick = async () => {
+    const out = $("send-result");
+    try { text(out, await invoke("pick_and_send_files")); }
+    catch (e) { text(out, String(e)); }
+  };
   $("wifi").onchange = (e) => save({ wifi: e.target.checked });
   $("discovery").onchange = (e) => save({ discovery: e.target.checked });
   $("usb").onchange = (e) => save({ usb: e.target.checked });

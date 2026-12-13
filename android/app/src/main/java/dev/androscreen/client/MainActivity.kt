@@ -119,15 +119,57 @@ class MainActivity : Activity(), Session.Ui {
         if (Session.state == Session.State.IDLE) scan()
     }
 
+    private val clipListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        Session.clipboardToPc()
+    }
+
     override fun onStart() {
         super.onStart()
         Session.ui = this
+        (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).addPrimaryClipChangedListener(clipListener)
         refresh()
     }
 
     override fun onStop() {
+        (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).removePrimaryClipChangedListener(clipListener)
         if (Session.ui === this) Session.ui = null
         super.onStop()
+    }
+
+    /** Android lets apps read the clipboard only while focused: catch up on what was copied elsewhere. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && Session.state == Session.State.STREAMING) root.post { Session.clipboardToPc() }
+    }
+
+    private fun pickFiles() {
+        val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PICK_FILES)
+        } catch (e: Exception) {
+            Session.toast("No file picker available")
+        }
+    }
+
+    @Deprecated("Framework Activity API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_FILES || resultCode != RESULT_OK || data == null) return
+        val c = Session.client ?: return
+        val uris = mutableListOf<android.net.Uri>()
+        data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris += clip.getItemAt(i).uri }
+        if (uris.isEmpty()) data.data?.let { uris += it }
+        for (u in uris) c.sendFile(u)
+        if (uris.isNotEmpty()) {
+            Session.toast(if (uris.size == 1) "Sending 1 file to the PC (Downloads\\AndroScreen)"
+                else "Sending ${uris.size} files to the PC (Downloads\\AndroScreen)")
+        }
     }
 
     // --- building the screen ---
@@ -247,6 +289,14 @@ class MainActivity : Activity(), Session.Ui {
                 shortcut("Snip", Protocol.MOD_WIN or Protocol.MOD_SHIFT, 'S'.code),
                 shortcut("Task Manager", ctrl or Protocol.MOD_SHIFT, Protocol.KEY_ESCAPE),
                 shortcut("Close window", Protocol.MOD_ALT, Protocol.KEY_F1 + 3),
+            )),
+            QuickMenu.Section("Share", listOf(
+                QuickMenu.Item("Send clipboard") { Session.clipboardToPc(force = true) },
+                QuickMenu.Item("Screenshot") {
+                    menu.close()
+                    Session.client?.requestScreenshot()
+                },
+                QuickMenu.Item("Send files") { menu.close(); pickFiles() },
             )),
             QuickMenu.Section("Session", listOf(
                 QuickMenu.Item("Minimize") { menu.close(); minimize() },
@@ -553,6 +603,7 @@ class MainActivity : Activity(), Session.Ui {
         val pip = check("Shrink to a floating window when I leave the app", settings.autoPip)
         val statsBox = check("Show size and delay in the corner", settings.showStats)
         val reconnect = check("Reconnect by itself if the connection drops", settings.autoReconnect)
+        val clip = check("Share the clipboard with the PC", settings.shareClipboard)
         val auto = check("Connect to the last PC when the app opens", settings.autoConnect)
 
         AlertDialog.Builder(this)
@@ -568,6 +619,7 @@ class MainActivity : Activity(), Session.Ui {
                 settings.autoPip = pip.isChecked
                 settings.showStats = statsBox.isChecked
                 settings.autoReconnect = reconnect.isChecked
+                settings.shareClipboard = clip.isChecked
                 settings.autoConnect = auto.isChecked
                 refresh()
             }
@@ -826,6 +878,7 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     companion object {
+        private const val PICK_FILES = 7
         private val BACKGROUND = Color.rgb(11, 15, 25)
         private val SURFACE_2 = Color.rgb(55, 65, 81)
         private val ACCENT = Color.rgb(37, 99, 235)

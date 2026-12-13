@@ -25,6 +25,12 @@ pub trait FrameSource {
     fn desktop_rect(&self) -> Option<Rect> {
         None
     }
+
+    /// The latest full-size picture (tightly packed BGRA, without the
+    /// pointer), for screenshots.
+    fn snapshot(&self) -> Option<(Vec<u8>, u32, u32)> {
+        None
+    }
 }
 
 /// Opens the source picked on the command line. `device` overrides the

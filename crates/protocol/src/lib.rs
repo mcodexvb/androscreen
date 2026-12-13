@@ -85,6 +85,18 @@ pub mod msg_type {
     pub const KEY: u8 = 0x23;
     /// Client -> host, 3 bytes [`super::KeyCombo`].
     pub const KEY_COMBO: u8 = 0x24;
+    /// Both ways, UTF-8 text: the other side's clipboard changed.
+    pub const CLIPBOARD: u8 = 0x70;
+    /// Client -> host, empty: save a screenshot of the shared screen on the PC.
+    pub const SCREENSHOT: u8 = 0x71;
+    /// Host -> client, UTF-8: something to tell the user (e.g. where a file went).
+    pub const NOTICE: u8 = 0x72;
+    /// Both ways, JSON [`super::FileOffer`]: a file transfer starts.
+    pub const FILE_OFFER: u8 = 0x73;
+    /// Both ways: id u32 BE, then up to [`super::FILE_CHUNK`] bytes of the file.
+    pub const FILE_DATA: u8 = 0x74;
+    /// Both ways: id u32 BE, then 1 byte: 1 = complete, 0 = cancelled.
+    pub const FILE_END: u8 = 0x75;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -500,6 +512,18 @@ impl KeyCombo {
     }
 }
 
+/// Largest file chunk either side sends in one FILE_DATA message.
+pub const FILE_CHUNK: usize = 128 * 1024;
+
+/// Announces a file the sender is about to send.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileOffer {
+    pub id: u32,
+    /// File name only, no directories.
+    pub name: String,
+    pub size: u64,
+}
+
 /// A decoded message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -520,6 +544,18 @@ pub enum Message {
     Text(String),
     Key(Key),
     KeyCombo(KeyCombo),
+    Clipboard(String),
+    Screenshot,
+    Notice(String),
+    FileOffer(FileOffer),
+    FileData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    FileEnd {
+        id: u32,
+        complete: bool,
+    },
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -552,6 +588,21 @@ impl Message {
             Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
             Message::Key(k) => (KEY, vec![*k as u8]),
             Message::KeyCombo(c) => (KEY_COMBO, c.encode()),
+            Message::Clipboard(t) => (CLIPBOARD, t.as_bytes().to_vec()),
+            Message::Screenshot => (SCREENSHOT, Vec::new()),
+            Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
+            Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
+            Message::FileData { id, data } => {
+                let mut p = Vec::with_capacity(4 + data.len());
+                p.extend_from_slice(&id.to_be_bytes());
+                p.extend_from_slice(data);
+                (FILE_DATA, p)
+            }
+            Message::FileEnd { id, complete } => {
+                let mut p = id.to_be_bytes().to_vec();
+                p.push(*complete as u8);
+                (FILE_END, p)
+            }
             Message::Error(e) => (ERROR, e.as_bytes().to_vec()),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
@@ -593,6 +644,28 @@ impl Message {
                 Ok(c) => Message::KeyCombo(c),
                 Err(_) => Message::Unknown(KEY_COMBO),
             },
+            CLIPBOARD => Message::Clipboard(String::from_utf8_lossy(payload).into_owned()),
+            SCREENSHOT => Message::Screenshot,
+            NOTICE => Message::Notice(String::from_utf8_lossy(payload).into_owned()),
+            FILE_OFFER => Message::FileOffer(serde_json::from_slice(payload).map_err(json_err)?),
+            FILE_DATA => {
+                if payload.len() < 4 {
+                    return Err(invalid("file data too short"));
+                }
+                Message::FileData {
+                    id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                    data: payload[4..].to_vec(),
+                }
+            }
+            FILE_END => {
+                if payload.len() < 5 {
+                    return Err(invalid("file end too short"));
+                }
+                Message::FileEnd {
+                    id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                    complete: payload[4] == 1,
+                }
+            }
             ERROR => Message::Error(String::from_utf8_lossy(payload).into_owned()),
             other => Message::Unknown(other),
         })
@@ -690,6 +763,22 @@ mod tests {
         }));
         roundtrip(Message::Text("héllo 👋".into()));
         roundtrip(Message::VideoPause(true));
+        roundtrip(Message::Clipboard("copied".into()));
+        roundtrip(Message::Screenshot);
+        roundtrip(Message::Notice("saved".into()));
+        roundtrip(Message::FileOffer(FileOffer {
+            id: 7,
+            name: "photo.jpg".into(),
+            size: 123_456,
+        }));
+        roundtrip(Message::FileData {
+            id: 7,
+            data: vec![1, 2, 3],
+        });
+        roundtrip(Message::FileEnd {
+            id: 7,
+            complete: true,
+        });
         roundtrip(Message::KeyCombo(KeyCombo {
             action: ComboAction::Tap,
             mods: mods::CTRL | mods::SHIFT,

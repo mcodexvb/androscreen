@@ -132,6 +132,11 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
   the pen is down. Settings choose what the side button does while touching
   (right-click, eraser) and when clicked while hovering (right-click, undo,
   middle-click).
+- **Share** (quick menu): the clipboard syncs both ways (text), Screenshot
+  saves the PC's shared screen in Pictures\AndroScreen on the PC, and Send
+  files puts files in Downloads\AndroScreen on the PC. To send from the PC,
+  drop files on the AndroScreen window or use "Send files to the phone" on its
+  Display tab; they land in Downloads/AndroScreen on the tablet.
 - **Keyboard** types on the PC, including Backspace, Enter, Tab and arrows. A
   keyboard attached to the tablet works too.
 - **Minimize** shrinks the PC's screen to a floating window (picture-in-picture),

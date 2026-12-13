@@ -24,6 +24,8 @@ pub struct Settings {
     pub max_size: u32,
     /// Let touches and the pen on the phone control the PC.
     pub allow_input: bool,
+    /// Keep the PC's and the phone's clipboards in step.
+    pub share_clipboard: bool,
     /// Accept phones over Wi-Fi (otherwise USB only).
     pub wifi: bool,
     /// Answer "find my PC" broadcasts on the local network.
@@ -50,6 +52,7 @@ impl Default for Settings {
             bitrate_kbps: 8000,
             max_size: 2560,
             allow_input: true,
+            share_clipboard: true,
             wifi: true,
             discovery: true,
             usb: true,
@@ -106,6 +109,9 @@ impl Settings {
         }
         if !self.allow_input {
             a.push("--no-input".into());
+        }
+        if !self.share_clipboard {
+            a.push("--no-clipboard".into());
         }
         if !self.discovery {
             a.push("--no-discovery".into());

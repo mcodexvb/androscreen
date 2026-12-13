@@ -8,7 +8,7 @@ use crate::extend::VirtualMonitor;
 use crate::identity::{Identity, PairedDevices};
 use crate::input;
 use crate::service::{Control, Event, LogObserver, Service};
-use crate::{tls, Args};
+use crate::{share, tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
     pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, VideoPacket,
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 /// Re-send the last picture at least this often, so the phone can tell a
 /// still screen from a dead connection.
 const IDLE_REFRESH: Duration = Duration::from_secs(1);
+/// File bytes sent per frame interval (about 15 MB/s at 30 fps).
+const FILE_BUDGET: usize = 512 * 1024;
 
 /// Long-lived state shared by all sessions.
 pub struct Host {
@@ -91,6 +93,9 @@ enum Incoming {
     Ping(u64),
     KeyframeRequest,
     Pause(bool),
+    Screenshot,
+    /// Tell the phone something (a file arrived, a screenshot was saved).
+    Notice(String),
 }
 
 fn serve(
@@ -202,12 +207,22 @@ fn serve(
     let closed = Arc::new(AtomicBool::new(false));
     let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
     let touches = input::spawn(touch_area.clone(), !args.no_input);
+    let clipboard: share::SharedClipboard =
+        (!args.no_clipboard).then(|| Arc::new(share::ClipboardSync::new()));
+    let notices = tx.clone();
     let reader_thread = {
         let closed = closed.clone();
+        let clipboard = clipboard.clone();
         std::thread::spawn(move || {
-            read_loop(reader, tx, touches);
+            read_loop(reader, tx, touches, clipboard);
             closed.store(true, Ordering::SeqCst);
         })
+    };
+    ctl.streaming.store(true, Ordering::SeqCst);
+    let mut extras = Extras {
+        notices,
+        clipboard,
+        files: share::FileSender::default(),
     };
 
     let result = stream_loop(
@@ -220,7 +235,10 @@ fn serve(
         (hello.screen_width, hello.screen_height),
         &touch_area,
         ctl,
+        &mut extras,
     );
+    ctl.streaming.store(false, Ordering::SeqCst);
+    ctl.outbox.lock().unwrap().clear();
     // Tell the phone why the session ends, so it can say so instead of a
     // bare "disconnected".
     let reason = match &result {
@@ -360,11 +378,21 @@ fn check_hello(h: &Hello) -> Result<()> {
     Ok(())
 }
 
+/// What the stream loop needs besides the video: notices to pass on, the
+/// clipboard, and files on their way to the phone.
+struct Extras {
+    notices: mpsc::Sender<Incoming>,
+    clipboard: share::SharedClipboard,
+    files: share::FileSender,
+}
+
 fn read_loop(
     mut reader: BufReader<tls::TlsReader>,
     tx: mpsc::Sender<Incoming>,
     touches: mpsc::Sender<input::InputEvent>,
+    clipboard: share::SharedClipboard,
 ) {
+    let mut files = share::FileReceiver::new(share::download_dir());
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
@@ -408,6 +436,34 @@ fn read_loop(
                 }
                 continue;
             }
+            Message::Clipboard(t) => {
+                if let Some(c) = &clipboard {
+                    c.apply(t);
+                }
+                continue;
+            }
+            Message::Screenshot => Incoming::Screenshot,
+            Message::FileOffer(o) => {
+                let name = o.name.clone();
+                match files.offer(o) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        log::warn!("receiving \"{name}\": {e:#}");
+                        Incoming::Notice(format!("The PC could not save \"{name}\": {e:#}"))
+                    }
+                }
+            }
+            Message::FileData { id, data } => match files.data(id, &data) {
+                Ok(()) => continue,
+                Err(e) => {
+                    log::warn!("{e:#}");
+                    Incoming::Notice(format!("The PC could not save a file: {e:#}"))
+                }
+            },
+            Message::FileEnd { id, complete } => match files.end(id, complete) {
+                Some(msg) => Incoming::Notice(msg),
+                None => continue,
+            },
             Message::Pong(_) => continue,
             other => {
                 log::debug!("ignoring {other:?}");
@@ -431,6 +487,7 @@ fn stream_loop<W: Write>(
     phone: (u32, u32),
     touch_area: &input::SharedRect,
     ctl: &Control,
+    extras: &mut Extras,
 ) -> Result<()> {
     let (mut w, mut h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
@@ -455,6 +512,35 @@ fn stream_loop<W: Write>(
                     answered = true;
                 }
                 Incoming::KeyframeRequest => encoder.force_keyframe(),
+                Incoming::Notice(t) => {
+                    write_message(writer, &Message::Notice(t))?;
+                    answered = true;
+                }
+                Incoming::Screenshot => {
+                    answered = true;
+                    match source.snapshot() {
+                        Some((bgra, sw, sh)) => {
+                            // PNG encoding takes a moment; keep the video going.
+                            let notices = extras.notices.clone();
+                            std::thread::spawn(move || {
+                                let msg = match share::save_screenshot(&bgra, sw, sh) {
+                                    Ok(p) => {
+                                        log::info!("screenshot saved to {}", p.display());
+                                        format!("Screenshot saved on the PC: {}", p.display())
+                                    }
+                                    Err(e) => {
+                                        format!("The PC could not save the screenshot: {e:#}")
+                                    }
+                                };
+                                let _ = notices.send(Incoming::Notice(msg));
+                            });
+                        }
+                        None => write_message(
+                            writer,
+                            &Message::Notice("There is no picture to save yet.".into()),
+                        )?,
+                    }
+                }
                 Incoming::Pause(p) => {
                     if p != paused {
                         log::info!(
@@ -555,6 +641,23 @@ fn stream_loop<W: Write>(
             }
         }
 
+        // Text copied on the PC goes to the phone.
+        if let Some(text) = extras.clipboard.as_ref().and_then(|c| c.poll()) {
+            write_message(writer, &Message::Clipboard(text))?;
+            writer.flush()?;
+        }
+        // Files from the PC app, a few chunks per frame so video keeps flowing.
+        for path in std::mem::take(&mut *ctl.outbox.lock().unwrap()) {
+            if let Err(e) = extras.files.add(&path) {
+                write_message(writer, &Message::Notice(format!("{e:#}")))?;
+            }
+        }
+        if !extras.files.is_empty() {
+            for m in extras.files.next(FILE_BUDGET) {
+                write_message(writer, &m)?;
+            }
+            writer.flush()?;
+        }
         if last_stats.elapsed() >= Duration::from_secs(5) {
             let secs = last_stats.elapsed().as_secs_f64();
             let (fps, kbps) = (

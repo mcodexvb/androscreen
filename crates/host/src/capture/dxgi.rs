@@ -333,6 +333,11 @@ impl FrameSource for DesktopDuplication {
         (self.width, self.height)
     }
 
+    fn snapshot(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.has_frame
+            .then(|| (self.buf.clone(), self.width, self.height))
+    }
+
     fn desktop_rect(&self) -> Option<Rect> {
         Some(self.rect)
     }

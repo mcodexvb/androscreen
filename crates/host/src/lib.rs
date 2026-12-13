@@ -12,6 +12,7 @@ pub mod identity;
 mod input;
 pub mod server;
 pub mod service;
+pub mod share;
 mod tls;
 
 pub use capture::list_displays;
@@ -85,6 +86,10 @@ pub struct Args {
     /// View only: ignore touches and pen input from the phone.
     #[arg(long)]
     pub no_input: bool,
+
+    /// Don't share the clipboard with the phone.
+    #[arg(long)]
+    pub no_clipboard: bool,
 
     /// Don't answer LAN discovery broadcasts (phones must type the address).
     #[arg(long)]

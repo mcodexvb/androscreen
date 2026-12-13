@@ -70,6 +70,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("auto_connect", false)
         set(v) = prefs.edit().putBoolean("auto_connect", v).apply()
 
+    /** Keep the tablet's and the PC's clipboards in step. */
+    var shareClipboard: Boolean
+        get() = prefs.getBoolean("share_clipboard", true)
+        set(v) = prefs.edit().putBoolean("share_clipboard", v).apply()
+
     /** Try again by itself when Wi-Fi or USB drops. */
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)

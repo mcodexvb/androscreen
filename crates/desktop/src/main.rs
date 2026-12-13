@@ -335,6 +335,40 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Sends files to the connected phone.
+fn send_files(app: &AppHandle, paths: Vec<PathBuf>) -> Result<String, String> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let state = app.state::<App>();
+    let service = state.service.lock().unwrap();
+    let Some(s) = service.as_ref() else {
+        return Err("Sharing is off.".into());
+    };
+    let n = paths.len();
+    s.send_files(paths).map_err(|e| e.to_string())?;
+    Ok(if n == 1 {
+        "Sending 1 file. It goes to Downloads/AndroScreen on the phone.".into()
+    } else {
+        format!("Sending {n} files. They go to Downloads/AndroScreen on the phone.")
+    })
+}
+
+/// Lets the person pick files, then sends them to the phone.
+#[tauri::command]
+async fn pick_and_send_files(app: AppHandle) -> Result<String, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Send files to the phone")
+        .pick_files()
+        .await;
+    let paths: Vec<PathBuf> = picked
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.path().to_path_buf())
+        .collect();
+    send_files(&app, paths)
+}
+
 /// Adds a Windows Firewall rule that lets AndroScreen accept phones on every
 /// network type. Hotspots usually count as "public", where the rule Windows
 /// creates on first run (private only) doesn't apply. Asks for admin rights.
@@ -473,7 +507,8 @@ fn main() {
             remove_paired,
             answer_pairing,
             set_autostart,
-            allow_all_networks
+            allow_all_networks,
+            pick_and_send_files
         ])
         .setup(move |app| {
             let dir = setup_dir;
@@ -521,9 +556,17 @@ fn main() {
         })
         .on_window_event(|window, event| {
             // Closing the window keeps AndroScreen running in the tray.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                // Files dropped on the window go to the phone.
+                tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    let result = send_files(window.app_handle(), paths.clone());
+                    let _ = window.emit("send-result", result.unwrap_or_else(|e| e));
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!());

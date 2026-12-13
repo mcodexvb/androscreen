@@ -61,6 +61,10 @@ pub(crate) struct Control {
     /// The connection being served, so `stop` can cut it off.
     pub active: Mutex<Option<TcpStream>>,
     pub observer: Arc<dyn Observer>,
+    /// Files the PC app asked to send to the connected phone.
+    pub outbox: Mutex<Vec<std::path::PathBuf>>,
+    /// A phone is streaming, so files can be sent.
+    pub streaming: AtomicBool,
 }
 
 impl Control {
@@ -95,6 +99,8 @@ impl Service {
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
             observer,
+            outbox: Mutex::new(Vec::new()),
+            streaming: AtomicBool::new(false),
         });
         let discovery = if !args.no_discovery && !args.bind.is_loopback() {
             discovery::spawn(
@@ -137,6 +143,15 @@ impl Service {
             thread: Some(thread),
             discovery,
         })
+    }
+
+    /// Queues files for the connected phone. Fails if no phone is connected.
+    pub fn send_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        if !self.control.streaming.load(Ordering::SeqCst) {
+            anyhow::bail!("No phone is connected.");
+        }
+        self.control.outbox.lock().unwrap().extend(paths);
+        Ok(())
     }
 
     /// Ends the current session (if any) and stops listening.

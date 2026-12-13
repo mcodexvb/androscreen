@@ -2,6 +2,7 @@ package dev.androscreen.client
 
 import android.util.Log
 import org.json.JSONObject
+import java.nio.ByteBuffer
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -41,7 +42,18 @@ class StreamClient(
         fun onRoundTrip(ms: Long)
         /** [streamed] is true if video had started, i.e. this was a working session that dropped. */
         fun onDisconnected(error: Throwable?, streamed: Boolean)
+        /** Text was copied on the PC. */
+        fun onClipboard(text: String) {}
+        /** The PC has something to tell the user. */
+        fun onNotice(text: String) {}
+        /** A file from the PC was saved in Downloads/AndroScreen. */
+        fun onFileReceived(name: String) {}
+        /** A file finished sending (or failed, with [error]). */
+        fun onFileSent(name: String, error: String?) {}
     }
+
+    private val incoming = IncomingFiles(context)
+    private var nextFileId = 0
 
     val decoder = VideoDecoder(
         onNeedKeyframe = { send(Protocol.REQUEST_KEYFRAME, ByteArray(0)) },
@@ -89,6 +101,51 @@ class StreamClient(
 
     /** A shortcut such as Ctrl+C: `sendShortcut(MOD_CTRL, 'C'.code)`. */
     fun sendShortcut(mods: Int, key: Int) = sendCombo(Protocol.COMBO_TAP, mods, key)
+
+    fun sendClipboard(text: String) {
+        if (text.isNotEmpty() && text.length <= 1_000_000) send(Protocol.CLIPBOARD, text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun requestScreenshot() = send(Protocol.SCREENSHOT, ByteArray(0))
+
+    /** Sends a file the user picked, on a background thread. */
+    fun sendFile(uri: android.net.Uri) {
+        val id = synchronized(this) { ++nextFileId }
+        Thread({
+            val (name, knownSize) = try { describe(context, uri) } catch (e: Exception) { "file" to -1L }
+            try {
+                val cr = context.contentResolver
+                // The PC needs the exact size up front.
+                val size = if (knownSize >= 0) knownSize else cr.openInputStream(uri)!!.use { s ->
+                    var n = 0L
+                    val b = ByteArray(64 * 1024)
+                    while (true) { val r = s.read(b); if (r < 0) break; n += r }
+                    n
+                }
+                send(Protocol.FILE_OFFER, org.json.JSONObject()
+                    .put("id", id).put("name", name).put("size", size).toString().toByteArray(Charsets.UTF_8))
+                var sent = 0L
+                cr.openInputStream(uri)!!.use { s ->
+                    val buf = ByteArray(Protocol.FILE_CHUNK)
+                    while (running.get()) {
+                        val n = s.read(buf)
+                        if (n < 0) break
+                        // Don't let a big file fill memory; wait for the network.
+                        while (queue.size > 8 && running.get()) Thread.sleep(5)
+                        send(Protocol.FILE_DATA, ByteBuffer.allocate(4 + n).putInt(id).put(buf, 0, n).array())
+                        sent += n
+                    }
+                }
+                val ok = running.get() && sent == size
+                send(Protocol.FILE_END, ByteBuffer.allocate(5).putInt(id).put((if (ok) 1 else 0).toByte()).array())
+                listener.onFileSent(name, if (ok) null else "the connection ended")
+            } catch (e: Exception) {
+                Log.w(TAG, "sending $name", e)
+                send(Protocol.FILE_END, ByteBuffer.allocate(5).putInt(id).put(0).array())
+                listener.onFileSent(name, e.message ?: e.javaClass.simpleName)
+            }
+        }, "androscreen-file").start()
+    }
 
     fun sendKey(key: Int) {
         send(Protocol.KEY, byteArrayOf(key.toByte()))
@@ -169,6 +226,11 @@ class StreamClient(
                     Protocol.VIDEO -> decoder.queue(Protocol.parseVideo(frame.payload))
                     Protocol.STREAM_CONFIG -> streamConfig(frame.payload)
                     Protocol.ERROR -> throw HostClosedException(String(frame.payload, Charsets.UTF_8))
+                    Protocol.CLIPBOARD -> listener.onClipboard(String(frame.payload, Charsets.UTF_8))
+                    Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
+                    Protocol.FILE_OFFER -> incoming.offer(frame.payload)
+                    Protocol.FILE_DATA -> incoming.data(frame.payload)
+                    Protocol.FILE_END -> incoming.end(frame.payload)?.let { listener.onFileReceived(it) }
                     Protocol.PING -> send(Protocol.PONG, frame.payload)
                     Protocol.PONG -> {
                         val sentNs = Protocol.readU64(frame.payload)
@@ -184,6 +246,7 @@ class StreamClient(
             try { socket?.close() } catch (ignored: Exception) {}
             decoder.close()
             writer?.interrupt()
+            incoming.close()
             listener.onDisconnected(error, streamed)
         }
     }

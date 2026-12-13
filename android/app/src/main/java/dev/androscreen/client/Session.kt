@@ -127,6 +127,50 @@ object Session {
         override fun onDisconnected(error: Throwable?, streamed: Boolean) {
             main.post { if (current()) ended(error, streamed) }
         }
+
+        override fun onClipboard(text: String) {
+            main.post { if (current()) clipboardFromPc(text) }
+        }
+
+        override fun onNotice(text: String) {
+            main.post { if (current()) toast(text) }
+        }
+
+        override fun onFileReceived(name: String) {
+            main.post { toast("Received $name (in Downloads/AndroScreen)") }
+        }
+
+        override fun onFileSent(name: String, error: String?) {
+            main.post { if (error != null) toast("Could not send $name: $error") }
+        }
+    }
+
+    /** The text both clipboards had last, so a change isn't sent back where it came from. */
+    private var lastClip: String? = null
+
+    private fun clipboardFromPc(text: String) {
+        if (!settings.shareClipboard) return
+        lastClip = text
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("Copied on the PC", text))
+    }
+
+    /** Sends the tablet's clipboard to the PC if it changed. Call while the app has focus. */
+    fun clipboardToPc(force: Boolean = false) {
+        val c = client ?: return
+        if (!settings.shareClipboard && !force) return
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val text = try {
+            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(app)?.toString()
+        } catch (e: Exception) { null } ?: return
+        if (text.isEmpty() || (!force && text == lastClip)) return
+        lastClip = text
+        c.sendClipboard(text)
+        if (force) toast("Clipboard sent to the PC")
+    }
+
+    fun toast(text: String) {
+        android.widget.Toast.makeText(app, text, android.widget.Toast.LENGTH_LONG).show()
     }
 
     private fun streaming(width: Int, height: Int) {

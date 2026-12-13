@@ -31,6 +31,14 @@ object Protocol {
     const val PAIR_REVEAL: Int = 0x52
     const val PAIR_CONFIRM: Int = 0x53
     const val PAIR_RESULT: Int = 0x54
+    const val CLIPBOARD: Int = 0x70
+    const val SCREENSHOT: Int = 0x71
+    const val NOTICE: Int = 0x72
+    const val FILE_OFFER: Int = 0x73
+    const val FILE_DATA: Int = 0x74
+    const val FILE_END: Int = 0x75
+    const val FILE_CHUNK = 128 * 1024
+
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60
 
