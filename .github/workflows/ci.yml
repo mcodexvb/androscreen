@@ -32,6 +32,32 @@ jobs:
           name: androscreen-windows
           path: target/release/androscreen.exe
 
+  # The desktop app (tray icon, pairing dialog, settings) and its installer.
+  desktop-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: cargo clippy -p androscreen-desktop --all-targets -- -D warnings
+      - run: cargo test -p androscreen-desktop
+      - name: Build installer
+        working-directory: crates/desktop
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+      - name: Collect installer
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/bundle/nsis/*-setup.exe dist/AndroScreen-setup.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: androscreen-desktop
+          path: dist/AndroScreen-setup.exe
+
   android:
     runs-on: ubuntu-latest
     defaults:
@@ -65,7 +91,7 @@ jobs:
   # without signing in to GitHub (workflow artifacts need a signed-in user).
   test-build-release:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    needs: [rust-windows, android]
+    needs: [rust-windows, desktop-windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -84,4 +110,5 @@ jobs:
             --target "${{ github.event.pull_request.head.sha }}" \
             --title "Test build for PR #${{ github.event.pull_request.number }}" \
             --notes "Unreviewed test build of ${{ github.event.pull_request.head.sha }}. Not a release." \
+            dist/androscreen-desktop/AndroScreen-setup.exe \
             dist/androscreen-windows/androscreen.exe dist/androscreen.apk

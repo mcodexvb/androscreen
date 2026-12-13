@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/host"]
+members = ["crates/protocol", "crates/host", "crates/desktop"]
+# The desktop app needs WebView system libraries; build it explicitly with
+# `-p androscreen-desktop`.
+default-members = ["crates/protocol", "crates/host"]
 
 [workspace.package]
 version = "0.1.0"

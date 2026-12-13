@@ -25,6 +25,7 @@ pub fn config_dir() -> Result<PathBuf> {
     }))
 }
 
+#[derive(Clone)]
 pub struct Identity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
@@ -161,6 +162,17 @@ impl PairedDevices {
         Ok(token)
     }
 
+    /// Unpairs one phone (by its index in `list()`), returning its name.
+    pub fn remove(&self, index: usize) -> Result<Option<String>> {
+        let mut devices = self.devices.lock().unwrap();
+        if index >= devices.len() {
+            return Ok(None);
+        }
+        let removed = devices.remove(index);
+        self.save(&devices)?;
+        Ok(Some(removed.name))
+    }
+
     pub fn clear(&self) -> Result<usize> {
         let mut devices = self.devices.lock().unwrap();
         let n = devices.len();
@@ -207,6 +219,10 @@ mod tests {
         assert!(!on_disk.contains(&token), "raw token must not be stored");
         let reloaded = PairedDevices::load(&dir).unwrap();
         assert_eq!(reloaded.check(&token).as_deref(), Some("Tab S6 Lite"));
+        let second = reloaded.add("Pixel").unwrap();
+        assert_eq!(reloaded.remove(1).unwrap().as_deref(), Some("Pixel"));
+        assert!(reloaded.check(&second).is_none());
+        assert_eq!(reloaded.remove(5).unwrap(), None);
         assert_eq!(reloaded.clear().unwrap(), 1);
         assert!(reloaded.check(&token).is_none());
         std::fs::remove_dir_all(dir).unwrap();

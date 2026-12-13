@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AndroScreen</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <img src="logo.png" alt="" class="logo">
+    <div class="title">
+      <h1>AndroScreen</h1>
+      <div class="sub">This PC: <strong id="pc-name">…</strong></div>
+    </div>
+    <button id="share-toggle" class="primary">Stop sharing</button>
+  </header>
+
+  <section class="status-card" id="status-card">
+    <span class="dot" id="status-dot"></span>
+    <div>
+      <div class="status-title" id="status-title">Starting…</div>
+      <div class="status-detail" id="status-detail"></div>
+      <div class="status-detail usb-note hidden" id="usb-note"></div>
+    </div>
+  </section>
+  <div class="banner error hidden" id="error-banner"></div>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="display" class="active">Display</button>
+    <button role="tab" data-tab="connection">Connection</button>
+    <button role="tab" data-tab="phones">Paired phones</button>
+    <button role="tab" data-tab="activity">Activity</button>
+  </nav>
+
+  <main>
+    <section class="tab" id="tab-display">
+      <div class="field">
+        <label>What the phone shows</label>
+        <div class="choice">
+          <label class="option"><input type="radio" name="mode" value="extend">
+            <span><strong>Second screen</strong><small>The phone becomes an extra monitor. Drag windows onto it.</small></span></label>
+          <label class="option"><input type="radio" name="mode" value="mirror">
+            <span><strong>Mirror</strong><small>The phone shows the same picture as one of your monitors.</small></span></label>
+        </div>
+        <div class="hint hidden" id="extend-note">Second screen needs Windows and the free Virtual Display Driver.</div>
+      </div>
+      <div class="field" id="display-field">
+        <label for="display">Monitor to mirror</label>
+        <select id="display"></select>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="fps">Frame rate</label>
+          <select id="fps">
+            <option value="24">24 fps</option><option value="30">30 fps</option>
+            <option value="45">45 fps</option><option value="60">60 fps</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bitrate">Quality</label>
+          <select id="bitrate">
+            <option value="3000">Data saver (3 Mbit/s)</option>
+            <option value="8000">Balanced (8 Mbit/s)</option>
+            <option value="15000">High (15 Mbit/s)</option>
+            <option value="25000">Best (25 Mbit/s)</option>
+          </select>
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" id="allow-input">
+        <span>Let touch and pen on the phone control this PC</span></label>
+    </section>
+
+    <section class="tab hidden" id="tab-connection">
+      <label class="check"><input type="checkbox" id="wifi">
+        <span>Allow phones on Wi-Fi <small>Connections are encrypted, and each phone must be paired once.</small></span></label>
+      <label class="check"><input type="checkbox" id="discovery">
+        <span>Let phones on this network find this PC</span></label>
+      <label class="check"><input type="checkbox" id="usb">
+        <span>Allow phones on a USB cable <small>Needs USB debugging on the phone and Android platform-tools (adb) on this PC.</small></span></label>
+      <div class="field">
+        <label for="adb-path">adb location</label>
+        <input id="adb-path" type="text" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="port">Port</label>
+        <input id="port" type="number" min="1024" max="65535">
+      </div>
+      <hr>
+      <label class="check"><input type="checkbox" id="autostart">
+        <span>Start AndroScreen when I sign in to Windows</span></label>
+      <label class="check"><input type="checkbox" id="share-on-launch">
+        <span>Start sharing when AndroScreen opens</span></label>
+      <p class="hint">Closing this window keeps AndroScreen running in the system tray. Use Quit in the tray menu to exit.</p>
+    </section>
+
+    <section class="tab hidden" id="tab-phones">
+      <p class="hint">Phones listed here connect without asking. Remove a phone to make it pair again.</p>
+      <ul class="list" id="paired-list"></ul>
+      <p class="hint">PC security code: <code id="fingerprint"></code><br>
+        The phone remembers this code and refuses to connect if it ever changes.</p>
+    </section>
+
+    <section class="tab hidden" id="tab-activity">
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <footer><span id="version"></span></footer>
+
+  <div class="modal hidden" id="pairing">
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pair-title">
+      <h2 id="pair-title">Pair a new phone?</h2>
+      <p><strong id="pair-device"></strong> wants to use this PC as its screen.</p>
+      <p>Check that the phone shows the same code:</p>
+      <div class="code" id="pair-code"></div>
+      <p class="hint">Only accept if the codes match and you are pairing this phone right now.
+        <span id="pair-timer"></span></p>
+      <div class="actions">
+        <button id="pair-decline">Decline</button>
+        <button id="pair-accept" class="primary">Codes match, pair</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
