@@ -10,7 +10,7 @@ use super::cursor::{self, Shape, ShapeKind};
 use super::FrameSource;
 use crate::convert::BgraFrame;
 use crate::input::Rect;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -200,6 +200,7 @@ impl DesktopDuplication {
     /// fine: frames are scaled to the stream size, and the touch area follows
     /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
+        const MAX_LOST_STREAK: u32 = 30;
         let quick = self
             .last_lost
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -214,10 +215,21 @@ impl DesktopDuplication {
                 }
             );
         }
+        // Still lost after about half a minute: give up on this capture so
+        // the session ends and the tablet reconnects with a fresh one (it
+        // does that by itself), instead of showing a frozen picture.
+        if streak >= MAX_LOST_STREAK {
+            bail!("screen capture keeps failing (secure desktop or display change); restarting the session");
+        }
         // Lost again right away: wait a little longer each time (up to a
         // second) instead of spinning while the screen is locked.
         if streak > 0 {
             std::thread::sleep(Duration::from_millis(u64::from(streak.min(10)) * 100));
+        }
+        // After a UAC prompt or the lock screen, duplication only works from
+        // the desktop that now has the input: move this thread to it.
+        if streak >= 2 {
+            attach_input_desktop();
         }
         // Right after a mode change the output can refuse duplication for a moment.
         let mut last_err = None;
@@ -417,5 +429,29 @@ impl FrameSource for DesktopDuplication {
             height: self.height,
             stride: self.width as usize * 4,
         }))
+    }
+}
+
+/// Switches the calling thread to the desktop that receives input (after a
+/// secure desktop such as UAC or the lock screen goes away). Best effort.
+fn attach_input_desktop() {
+    use windows::Win32::System::StationsAndDesktops::{
+        OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+    };
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    unsafe {
+        match OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(GENERIC_ALL),
+        ) {
+            // The handle stays open while the thread uses the desktop.
+            Ok(desk) => {
+                if let Err(e) = SetThreadDesktop(desk) {
+                    log::debug!("SetThreadDesktop: {e}");
+                }
+            }
+            Err(e) => log::debug!("OpenInputDesktop: {e}"),
+        }
     }
 }
