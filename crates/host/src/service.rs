@@ -63,7 +63,45 @@ impl Observer for LogObserver {
 }
 
 /// Shared between the service handle and the server threads.
+/// What a connected tablet may do. Changes apply at once, also during a
+/// session (the PC app's switches).
+#[derive(Debug)]
+pub struct Permissions {
+    /// Touch, pen, mouse and keyboard from the tablet control the PC.
+    pub control: AtomicBool,
+    pub clipboard: AtomicBool,
+    /// The tablet may send files to the PC.
+    pub files: AtomicBool,
+    /// The PC's sound may be sent to the tablet.
+    pub sound: AtomicBool,
+}
+
+impl Permissions {
+    pub fn from_args(args: &crate::Args) -> Self {
+        Self {
+            control: AtomicBool::new(!args.no_input),
+            clipboard: AtomicBool::new(!args.no_clipboard),
+            files: AtomicBool::new(!args.no_files),
+            sound: AtomicBool::new(!args.no_sound),
+        }
+    }
+
+    pub fn control(&self) -> bool {
+        self.control.load(Ordering::Relaxed)
+    }
+    pub fn clipboard(&self) -> bool {
+        self.clipboard.load(Ordering::Relaxed)
+    }
+    pub fn files(&self) -> bool {
+        self.files.load(Ordering::Relaxed)
+    }
+    pub fn sound(&self) -> bool {
+        self.sound.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) struct Control {
+    pub perms: Arc<Permissions>,
     pub stop: Arc<AtomicBool>,
     /// The connection being served, so `stop` can cut it off.
     pub active: Mutex<Option<TcpStream>>,
@@ -122,6 +160,7 @@ impl Service {
             crate::extend::tidy();
         }
         let control = Arc::new(Control {
+            perms: Arc::new(Permissions::from_args(&args)),
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
             observer,
@@ -174,6 +213,18 @@ impl Service {
             discovery,
             internet,
         })
+    }
+
+    /// Changes what the tablet may do, right away.
+    pub fn set_permissions(&self, control: bool, clipboard: bool, files: bool, sound: bool) {
+        let p = &self.control.perms;
+        p.control.store(control, Ordering::Relaxed);
+        p.clipboard.store(clipboard, Ordering::Relaxed);
+        p.files.store(files, Ordering::Relaxed);
+        p.sound.store(sound, Ordering::Relaxed);
+        log::info!(
+            "tablet may now: control {control}, clipboard {clipboard}, files {files}, sound {sound}"
+        );
     }
 
     /// Queues files for the connected phone. Fails if no phone is connected.

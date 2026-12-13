@@ -96,6 +96,8 @@ function render() {
   });
   $("allow-input").checked = s.settings.allow_input;
   $("share-clipboard").checked = s.settings.share_clipboard;
+  $("allow-files").checked = s.settings.allow_files;
+  $("allow-sound").checked = s.settings.allow_sound;
   $("wifi").checked = s.settings.wifi;
   $("discovery").checked = s.settings.discovery;
   $("discovery").disabled = !s.settings.wifi;
@@ -211,6 +213,8 @@ function wire() {
   $("encoder").onchange = (e) => save({ encoder: e.target.value });
   $("allow-input").onchange = (e) => save({ allow_input: e.target.checked });
   $("share-clipboard").onchange = (e) => save({ share_clipboard: e.target.checked });
+  $("allow-files").onchange = (e) => save({ allow_files: e.target.checked });
+  $("allow-sound").onchange = (e) => save({ allow_sound: e.target.checked });
   window.__TAURI__.event.listen("send-result", (e) => text($("send-result"), e.payload));
   $("send-files").onclick = async () => {
     const out = $("send-result");

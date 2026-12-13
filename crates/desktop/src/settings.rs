@@ -26,6 +26,10 @@ pub struct Settings {
     pub allow_input: bool,
     /// Keep the PC's and the phone's clipboards in step.
     pub share_clipboard: bool,
+    /// Accept files sent from the tablet.
+    pub allow_files: bool,
+    /// Let the tablet play the PC's sound.
+    pub allow_sound: bool,
     /// Accept phones over Wi-Fi (otherwise USB only).
     pub wifi: bool,
     /// Answer "find my PC" broadcasts on the local network.
@@ -60,6 +64,8 @@ impl Default for Settings {
             max_size: 2560,
             allow_input: true,
             share_clipboard: true,
+            allow_files: true,
+            allow_sound: true,
             wifi: true,
             discovery: true,
             usb: true,
@@ -74,6 +80,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The same settings with what a tablet may do left out: those change
+    /// live, without restarting sharing.
+    pub fn without_permissions(&self) -> Self {
+        Self {
+            allow_input: true,
+            share_clipboard: true,
+            allow_files: true,
+            allow_sound: true,
+            ..self.clone()
+        }
+    }
+
     fn path(dir: &Path) -> PathBuf {
         dir.join("settings.json")
     }
@@ -122,6 +140,12 @@ impl Settings {
         }
         if !self.share_clipboard {
             a.push("--no-clipboard".into());
+        }
+        if !self.allow_files {
+            a.push("--no-files".into());
+        }
+        if !self.allow_sound {
+            a.push("--no-sound".into());
         }
         if !self.discovery {
             a.push("--no-discovery".into());

@@ -103,6 +103,14 @@ pub struct Args {
     #[arg(long)]
     pub no_clipboard: bool,
 
+    /// Refuse files sent from the tablet.
+    #[arg(long)]
+    pub no_files: bool,
+
+    /// Don't send the PC's sound to the tablet.
+    #[arg(long)]
+    pub no_sound: bool,
+
     /// Let paired tablets connect from the internet: listen on IPv6 too and
     /// ask the router to open the port (UPnP). Pairing stays local-only.
     #[arg(long)]

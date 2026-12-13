@@ -331,7 +331,15 @@ fn save_settings(app: AppHandle, state: State<'_, App>, settings: Settings) -> R
     settings.save(&state.dir).map_err(|e| format!("{e:#}"))?;
     let restart = {
         let mut current = state.settings.lock().unwrap();
-        let differs = *current != settings;
+        let differs = current.without_permissions() != settings.without_permissions();
+        if let Some(service) = state.service.lock().unwrap().as_ref() {
+            service.set_permissions(
+                settings.allow_input,
+                settings.share_clipboard,
+                settings.allow_files,
+                settings.allow_sound,
+            );
+        }
         *current = settings;
         differs && state.status.lock().unwrap().sharing
     };

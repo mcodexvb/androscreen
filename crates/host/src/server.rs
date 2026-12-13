@@ -338,15 +338,16 @@ fn serve(
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
-    let touches = input::spawn(touch_area.clone(), !args.no_input);
-    let clipboard: share::SharedClipboard =
-        (!args.no_clipboard).then(|| Arc::new(share::ClipboardSync::new()));
+    // Both run always; `ctl.perms` decides, live, what gets through.
+    let touches = input::spawn(touch_area.clone(), true);
+    let clipboard: share::SharedClipboard = Some(Arc::new(share::ClipboardSync::new()));
     let notices = tx.clone();
     let reader_thread = {
         let closed = closed.clone();
         let clipboard = clipboard.clone();
+        let perms = ctl.perms.clone();
         std::thread::spawn(move || {
-            read_loop(reader, tx, touches, clipboard);
+            read_loop(reader, tx, touches, clipboard, perms);
             closed.store(true, Ordering::SeqCst);
         })
     };
@@ -679,6 +680,7 @@ fn read_loop(
     tx: mpsc::Sender<Incoming>,
     touches: mpsc::Sender<input::InputEvent>,
     clipboard: share::SharedClipboard,
+    perms: Arc<crate::service::Permissions>,
 ) {
     let mut files = share::FileReceiver::new(share::download_dir());
     // Started on first use; the tablet only sends camera or microphone data
@@ -715,42 +717,63 @@ fn read_loop(
             Message::RequestKeyframe => Incoming::KeyframeRequest,
             Message::VideoPause(p) => Incoming::Pause(p),
             Message::Touch(t) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Touch(t)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::Mouse(m) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Mouse(m)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::Ink(e) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Ink(e)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::Text(t) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Text(t)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::Key(k) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Key(k)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::KeyCombo(c) => {
+                if !perms.control() {
+                    continue;
+                }
                 if touches.send(input::InputEvent::Combo(c)).is_err() {
                     return;
                 }
                 continue;
             }
             Message::Clipboard(t) => {
+                if !perms.clipboard() {
+                    continue;
+                }
                 if let Some(c) = &clipboard {
                     c.apply(t);
                 }
@@ -758,6 +781,10 @@ fn read_loop(
             }
             Message::Screenshot => Incoming::Screenshot,
             Message::SelectDisplay(i) => Incoming::SelectDisplay(i as usize),
+            Message::FileOffer(o) if !perms.files() => {
+                log::info!("refused \"{}\" from the tablet: files are off", o.name);
+                Incoming::Notice("This PC doesn't accept files from the tablet right now.".into())
+            }
             Message::FileOffer(o) => {
                 let name = o.name.clone();
                 match files.offer(o) {
@@ -793,14 +820,29 @@ fn read_loop(
                 continue;
             }
             Message::PcAudioState(s) => {
-                if !s.on {
+                if s.on && !perms.sound() {
+                    pc_audio = None;
+                    if tx
+                        .send(Incoming::Notice(
+                            "This PC doesn't share its sound right now.".into(),
+                        ))
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else if !s.on {
                     pc_audio = None;
                 } else if !pc_audio.as_ref().is_some_and(|a| a.is_running()) {
                     // Stop a failed one first.
                     let _ = pc_audio.take();
                     let tx = audio_tx.clone();
                     let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let perms = perms.clone();
                     pc_audio = Some(crate::pcaudio::PcAudio::start(Box::new(move |m| {
+                        // Turned off on the PC: stop recording.
+                        if !perms.sound() {
+                            return false;
+                        }
                         // About half a second of sound waiting on a slow
                         // network: drop frames instead of adding delay.
                         if matches!(m, Message::PcAudio { .. })
@@ -1052,9 +1094,13 @@ fn stream_loop<W: Write>(
         }
 
         // Text copied on the PC goes to the phone.
+        // (Polled even when sharing is off, so turning it on doesn't send
+        // something copied earlier.)
         if let Some(text) = extras.clipboard.as_ref().and_then(|c| c.poll()) {
-            write_message(writer, &Message::Clipboard(text))?;
-            writer.flush()?;
+            if ctl.perms.clipboard() {
+                write_message(writer, &Message::Clipboard(text))?;
+                writer.flush()?;
+            }
         }
         // Files from the PC app, a few chunks per frame so video keeps flowing.
         for path in std::mem::take(&mut *ctl.outbox.lock().unwrap()) {
@@ -1135,6 +1181,9 @@ mod tests {
             approver: Arc::new(Yes),
         };
         let ctl = Control {
+            perms: Arc::new(crate::service::Permissions::from_args(
+                &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
+            )),
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
             observer: Arc::new(Quiet),
@@ -1245,6 +1294,9 @@ mod tests {
         };
         let token = host.paired.add("Tab", Some(&spki)).unwrap();
         let ctl = Control {
+            perms: Arc::new(crate::service::Permissions::from_args(
+                &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
+            )),
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
             observer: Arc::new(Quiet),
