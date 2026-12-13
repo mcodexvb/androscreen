@@ -16,13 +16,32 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 pub mod h264;
+pub mod pairing;
 
 /// Bumped on any incompatible change to the framing or message layout.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Default TCP port. With USB, `adb reverse tcp:27183 tcp:27183` makes the
 /// phone's `127.0.0.1:27183` reach the PC.
 pub const DEFAULT_PORT: u16 = 27183;
+
+/// UDP port the PC listens on for LAN discovery broadcasts.
+pub const DISCOVERY_PORT: u16 = 27184;
+/// Payload of a discovery broadcast from the phone.
+pub const DISCOVERY_MAGIC: &[u8] = b"ANDROSCREEN_DISCOVER_V1";
+
+/// The PC's answer to a discovery broadcast (JSON over UDP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryReply {
+    pub protocol_version: u32,
+    /// Computer name, for the phone's list.
+    pub name: String,
+    /// TCP port to connect to.
+    pub port: u16,
+    /// Hex SHA-256 of the PC's TLS certificate; lets the phone mark PCs it
+    /// has already paired with.
+    pub fingerprint: String,
+}
 
 /// Upper bound for a single message payload, to reject garbage early.
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
@@ -42,6 +61,18 @@ pub mod msg_type {
     /// Client -> host, empty: ask the encoder for a new keyframe (e.g. after a
     /// decoder reset).
     pub const REQUEST_KEYFRAME: u8 = 0x40;
+
+    // Pairing (see `pairing.rs`). All run inside TLS, before STREAM_CONFIG.
+    /// Host -> client, 32 bytes: SHA-256 commitment to the host's nonce.
+    pub const PAIR_COMMIT: u8 = 0x50;
+    /// Client -> host, 32 bytes: the client's nonce.
+    pub const PAIR_NONCE: u8 = 0x51;
+    /// Host -> client, 32 bytes: the host's nonce (must match the commitment).
+    pub const PAIR_REVEAL: u8 = 0x52;
+    /// Client -> host, 1 byte: 1 if the user confirmed the code on the phone.
+    pub const PAIR_CONFIRM: u8 = 0x53;
+    /// Host -> client, JSON [`super::PairResult`].
+    pub const PAIR_RESULT: u8 = 0x54;
 }
 
 /// First message from the phone: who it is and what it can show.
@@ -55,6 +86,24 @@ pub struct Hello {
     pub screen_height: u32,
     /// Screen density in dpi, used later to pick a sensible scale for extend mode.
     pub density_dpi: u32,
+    /// Hex access token from an earlier pairing with this PC, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The phone doesn't recognise this PC's certificate and wants to pair,
+    /// even if it sent a token.
+    #[serde(default)]
+    pub pair: bool,
+}
+
+/// Outcome of pairing, sent by the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairResult {
+    pub accepted: bool,
+    /// Hex access token the phone presents on later connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// PC name, for the phone's list of paired PCs.
+    pub host_name: String,
 }
 
 /// Host's answer to [`Hello`]: the size of the video that will follow.
@@ -212,6 +261,11 @@ pub enum Message {
     Ping(u64),
     Pong(u64),
     RequestKeyframe,
+    PairCommit([u8; 32]),
+    PairNonce([u8; 32]),
+    PairReveal([u8; 32]),
+    PairConfirm(bool),
+    PairResult(PairResult),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
 }
@@ -230,6 +284,14 @@ impl Message {
             Message::Ping(t) => (PING, t.to_be_bytes().to_vec()),
             Message::Pong(t) => (PONG, t.to_be_bytes().to_vec()),
             Message::RequestKeyframe => (REQUEST_KEYFRAME, Vec::new()),
+            Message::PairCommit(b) => (PAIR_COMMIT, b.to_vec()),
+            Message::PairNonce(b) => (PAIR_NONCE, b.to_vec()),
+            Message::PairReveal(b) => (PAIR_REVEAL, b.to_vec()),
+            Message::PairConfirm(ok) => (PAIR_CONFIRM, vec![*ok as u8]),
+            Message::PairResult(r) => (
+                PAIR_RESULT,
+                serde_json::to_vec(r).map_err(io::Error::other)?,
+            ),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
     }
@@ -252,6 +314,11 @@ impl Message {
             PING => Message::Ping(u64_payload(payload)?),
             PONG => Message::Pong(u64_payload(payload)?),
             REQUEST_KEYFRAME => Message::RequestKeyframe,
+            PAIR_COMMIT => Message::PairCommit(bytes32(payload)?),
+            PAIR_NONCE => Message::PairNonce(bytes32(payload)?),
+            PAIR_REVEAL => Message::PairReveal(bytes32(payload)?),
+            PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
+            PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
             other => Message::Unknown(other),
         })
     }
@@ -293,6 +360,11 @@ pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
     Message::parse(header[0], &payload).map(Some)
 }
 
+fn bytes32(p: &[u8]) -> io::Result<[u8; 32]> {
+    p.try_into()
+        .map_err(|_| invalid("expected 32-byte payload"))
+}
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
@@ -321,6 +393,17 @@ mod tests {
             screen_width: 1080,
             screen_height: 2400,
             density_dpi: 420,
+            token: Some("ab".into()),
+            pair: true,
+        }));
+        roundtrip(Message::PairCommit([1; 32]));
+        roundtrip(Message::PairNonce([2; 32]));
+        roundtrip(Message::PairReveal([3; 32]));
+        roundtrip(Message::PairConfirm(true));
+        roundtrip(Message::PairResult(PairResult {
+            accepted: true,
+            token: Some("cd".into()),
+            host_name: "PC".into(),
         }));
         roundtrip(Message::StreamConfig(StreamConfig {
             protocol_version: PROTOCOL_VERSION,
