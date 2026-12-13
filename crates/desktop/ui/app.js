@@ -50,6 +50,7 @@ function render() {
 
   const errors = [];
   if (s.status.error) errors.push(s.status.error);
+  if (s.status.notice && s.status.device) errors.push(s.status.notice);
   $("error-banner").classList.toggle("hidden", errors.length === 0);
   text($("error-banner"), errors.join("\n"));
 

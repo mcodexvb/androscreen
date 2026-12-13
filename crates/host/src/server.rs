@@ -133,6 +133,9 @@ fn serve(
             Err(e) => {
                 // Better a mirrored screen than none at all.
                 log::error!("second screen unavailable, mirroring instead: {e:#}");
+                ctl.emit(Event::Notice {
+                    message: format!("Second screen unavailable, mirroring instead. {e:#}"),
+                });
                 None
             }
         }

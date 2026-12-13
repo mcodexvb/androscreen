@@ -30,6 +30,9 @@ pub enum Event {
         height: u32,
         extend: bool,
     },
+    /// Something the person should know about the current session, e.g. that
+    /// the second screen fell back to mirroring.
+    Notice { message: String },
     /// Streaming statistics, every few seconds.
     Stats { fps: f64, kbps: f64 },
     /// The phone went away; `error` says why if it wasn't a clean disconnect.

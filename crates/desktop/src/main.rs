@@ -42,6 +42,8 @@ struct Status {
     kbps: f64,
     /// Why sharing stopped or the last session failed.
     error: Option<String>,
+    /// A warning about the current session (e.g. mirroring instead of extending).
+    notice: Option<String>,
     /// USB (adb reverse) state: None = off, Some(Ok) / Some(Err(message)).
     usb: Option<Result<(), String>>,
 }
@@ -134,6 +136,9 @@ impl Observer for StatusObserver {
                     height,
                     extend,
                 } => {
+                    if extend {
+                        s.notice = None;
+                    }
                     s.device = Some(device);
                     s.width = width;
                     s.height = height;
@@ -142,6 +147,7 @@ impl Observer for StatusObserver {
                     s.kbps = 0.0;
                     s.error = None;
                 }
+                Event::Notice { message } => s.notice = Some(message),
                 Event::Stats { fps, kbps } => {
                     s.fps = fps;
                     s.kbps = kbps;
