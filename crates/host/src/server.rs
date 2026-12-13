@@ -27,6 +27,9 @@ pub fn run(args: &Args) -> Result<()> {
     let listener = TcpListener::bind((args.bind, args.port))
         .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
     log::info!("waiting for the phone on {}:{}", args.bind, args.port);
+    if args.extend && !args.keep_display {
+        crate::extend::tidy();
+    }
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,

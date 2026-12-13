@@ -94,6 +94,15 @@ impl Drop for VirtualMonitor {
     }
 }
 
+/// Called while no phone is connected: an attached VDD monitor is then an
+/// invisible screen that the mouse and new windows can wander into.
+pub fn tidy() {
+    if matches!(classify(&list_adapters()), Vdd::Ready(_)) {
+        log::info!("taking the unused virtual monitor off the desktop");
+        detach_all();
+    }
+}
+
 /// Takes every Virtual Display Driver display off the desktop. Other
 /// displays are not touched.
 fn detach_all() {
