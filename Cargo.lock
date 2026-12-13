@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "androscreen-host",
  "anyhow",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "androscreen-protocol",
  "anyhow",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
