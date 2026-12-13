@@ -38,6 +38,8 @@ pub struct Settings {
     pub start_sharing_on_launch: bool,
     /// Optional password a new tablet must enter to pair. Empty: none.
     pub pair_password: String,
+    /// "auto" (GPU encoder when available), "hardware" or "software".
+    pub encoder: String,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             port: 27183,
             start_sharing_on_launch: true,
             pair_password: String::new(),
+            encoder: "auto".into(),
         }
     }
 }
@@ -119,6 +122,11 @@ impl Settings {
         if !self.discovery {
             a.push("--no-discovery".into());
         }
+        let encoder = match self.encoder.as_str() {
+            "hardware" | "software" => self.encoder.as_str(),
+            _ => "auto",
+        };
+        a.push(format!("--encoder={encoder}"));
         if !self.pair_password.is_empty() {
             // One argument, so a password starting with "-" isn't read as a flag.
             a.push(format!("--pair-password={}", self.pair_password));

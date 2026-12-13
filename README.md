@@ -255,6 +255,17 @@ cd android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Video encoding
+
+On Windows, AndroScreen uses the graphics card's own H.264 encoder (AMD,
+Intel or NVIDIA, through Media Foundation) when there is one. It uses far less
+CPU than software encoding and gives a sharper picture at the same bitrate.
+It is set up for low delay: no B-frames, constant bitrate, and the bitrate
+follows the network. If the hardware encoder is missing or fails, the app
+switches to OpenH264 (software) by itself. Choose it in the PC app under
+**Display > Encoder**, or with `--encoder auto|hardware|software`. The
+Activity page shows which one is in use.
+
 ## Known limitations
 
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware

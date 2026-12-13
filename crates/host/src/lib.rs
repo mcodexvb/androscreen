@@ -8,8 +8,10 @@ pub mod approve;
 mod capture;
 mod convert;
 mod discovery;
-mod encoder;
+pub mod encoder;
 mod extend;
+#[cfg(windows)]
+mod hwenc;
 pub mod identity;
 mod ink;
 mod input;
@@ -78,6 +80,10 @@ pub struct Args {
     /// Video bitrate in kbit/s.
     #[arg(long, default_value_t = 8000)]
     pub bitrate_kbps: u32,
+
+    /// Video encoder: auto uses the GPU's hardware encoder when there is one.
+    #[arg(long, value_enum, default_value_t = encoder::EncoderKind::Auto)]
+    pub encoder: encoder::EncoderKind,
 
     /// Cap for the longer side of the video, in pixels.
     #[arg(long, default_value_t = 2560)]

@@ -85,6 +85,7 @@ function render() {
     sel.value = s.settings.display;
   }
   set($("fps"), (el) => el.value = String(s.settings.fps));
+  set($("encoder"), (el) => el.value = s.settings.encoder || "auto");
   set($("bitrate"), (el) => {
     el.value = String(s.settings.bitrate_kbps);
     if (el.value !== String(s.settings.bitrate_kbps)) {
@@ -195,6 +196,7 @@ function wire() {
   $("display").onchange = (e) => save({ display: Number(e.target.value) });
   $("fps").onchange = (e) => save({ fps: Number(e.target.value) });
   $("bitrate").onchange = (e) => save({ bitrate_kbps: Number(e.target.value) });
+  $("encoder").onchange = (e) => save({ encoder: e.target.value });
   $("allow-input").onchange = (e) => save({ allow_input: e.target.checked });
   $("share-clipboard").onchange = (e) => save({ share_clipboard: e.target.checked });
   window.__TAURI__.event.listen("send-result", (e) => text($("send-result"), e.payload));

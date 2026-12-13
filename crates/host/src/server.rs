@@ -220,7 +220,8 @@ fn serve(
         extend: virtual_monitor.is_some(),
     });
 
-    let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
+    let mut encoder = H264Encoder::new(args.encoder, width, height, args.fps, args.bitrate_kbps)?;
+    log::info!("video encoder: {}", encoder.describe());
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
@@ -787,7 +788,8 @@ fn stream_loop<W: Write>(
                             source_size.0,
                             source_size.1
                         );
-                        *encoder = H264Encoder::new(nw, nh, adapt.fps(), adapt.kbps())?;
+                        *encoder =
+                            H264Encoder::new(args.encoder, nw, nh, adapt.fps(), adapt.kbps())?;
                         (w, h) = (nw, nh);
                         i420 = vec![0u8; (w * h * 3 / 2) as usize];
                         write_message(

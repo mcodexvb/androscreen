@@ -98,7 +98,16 @@
               <option value="25000">Best (25 Mbit/s)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="encoder">Encoder</label>
+            <select id="encoder">
+              <option value="auto">Automatic</option>
+              <option value="hardware">Graphics card</option>
+              <option value="software">Software</option>
+            </select>
+          </div>
         </div>
+        <p class="hint" id="encoder-info">Automatic uses the graphics card's video encoder when there is one: less CPU and a sharper picture.</p>
       </div>
       <div class="card">
         <label class="switch"><span>Let touch and pen on the tablet control this PC</span>
