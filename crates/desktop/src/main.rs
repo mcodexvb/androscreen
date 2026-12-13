@@ -6,6 +6,7 @@
 
 mod approver;
 mod logger;
+mod qr;
 mod settings;
 
 use androscreen_host::approve::Approver;
@@ -79,6 +80,8 @@ struct Snapshot {
     autostart: bool,
     pairing: Option<PairingRequest>,
     log: Vec<String>,
+    /// "Scan to connect" QR code (SVG), or empty without a network address.
+    qr_svg: String,
 }
 
 fn changed(app: &AppHandle) {
@@ -277,6 +280,21 @@ fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         pairing: state.approver.pending(),
         log: logger::recent(),
+        qr_svg: {
+            let addrs = qr::local_addresses();
+            if addrs.is_empty() {
+                String::new()
+            } else {
+                let port = state.settings.lock().unwrap().port;
+                let link = qr::link(
+                    &addrs,
+                    port,
+                    &state.identity.name,
+                    &state.identity.fingerprint_hex(),
+                );
+                qr::svg(&link).unwrap_or_default()
+            }
+        },
     }
 }
 

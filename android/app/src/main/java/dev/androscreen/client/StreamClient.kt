@@ -28,6 +28,8 @@ class StreamClient(
     private val helloInfo: Protocol.HelloInfo,
     private val paired: PairedHosts,
     private val listener: Listener,
+    /** From a scanned QR code: the PC's certificate fingerprint (hex), or null. */
+    private val expectedFingerprint: String? = null,
 ) {
     interface Listener {
         /**
@@ -203,6 +205,9 @@ class StreamClient(
             val s = Tls.wrap(raw, host, port)
             socket = s
             val fingerprint = Pairing.hex(Tls.peerFingerprint(s))
+            if (expectedFingerprint != null && expectedFingerprint != fingerprint) {
+                throw SetupException("The computer at $host isn't the PC from the QR code. Scan the code again.")
+            }
             val known = paired.get(fingerprint)
             hostName = known?.name
             val input = DataInputStream(BufferedInputStream(s.inputStream, 1 shl 16))
@@ -291,7 +296,10 @@ class StreamClient(
         val fpBytes = fingerprint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val code = Pairing.format(Pairing.code(fpBytes, reveal.payload, phoneNonce))
         val previous = paired.fingerprintAt(host)
-        val ok = listener.confirmPairing(code, previous != null && previous != fingerprint)
+        // A scanned QR code already proved this is the right PC, so the
+        // phone doesn't need to compare codes; the PC still asks to accept.
+        val ok = fingerprint == expectedFingerprint ||
+            listener.confirmPairing(code, previous != null && previous != fingerprint)
         synchronized(o) {
             Protocol.write(o, Protocol.PAIR_CONFIRM, byteArrayOf(if (ok) 1 else 0))
             o.flush()

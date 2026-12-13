@@ -166,6 +166,10 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
 Windows does not let a normal app send input into windows running as
 administrator. To control those, run `androscreen` as administrator too.
 
+### Connect with a QR code
+
+The PC app's **Phones** tab shows a QR code. On the tablet tap **Scan QR code** and point it at it. The code holds the PC's addresses and its security fingerprint, so the tablet finds the PC even where searching doesn't work (phone hotspots) and knows it reached the right PC; you only accept the tablet on the PC. Scanning uses Google Play services (no camera permission needed).
+
 ### Presentation mode
 
 Open the quick menu and tap **Present**. The laptop can stay at the projector while you walk around with the tablet (Wi-Fi or a phone hotspot).

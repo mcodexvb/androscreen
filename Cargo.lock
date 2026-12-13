@@ -43,13 +43,15 @@ dependencies = [
 
 [[package]]
 name = "androscreen-desktop"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "androscreen-host",
  "anyhow",
  "chrono",
  "clap",
+ "if-addrs",
  "log",
+ "qrcode",
  "rfd",
  "serde",
  "serde_json",
@@ -61,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-host"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "androscreen-protocol",
  "anyhow",
@@ -84,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1999,6 +2001,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3108,6 +3120,12 @@ name = "pxfm"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-xml"

@@ -46,7 +46,8 @@ object Session {
     var retryIn = 0
         private set
 
-    private var target: Triple<String, Int, Protocol.HelloInfo>? = null
+    private data class Target(val first: String, val second: Int, val info: Protocol.HelloInfo, val fingerprint: String?)
+    private var target: Target? = null
     private var attempt = 0
     private var reconnectStarted = 0L
     private val retry = Runnable { tick() }
@@ -59,10 +60,10 @@ object Session {
 
     val hostName: String get() = client?.hostName ?: target?.first ?: ""
 
-    fun connect(host: String, port: Int, info: Protocol.HelloInfo) {
+    fun connect(host: String, port: Int, info: Protocol.HelloInfo, fingerprint: String? = null) {
         if (client != null) return
         main.removeCallbacks(retry)
-        target = Triple(host, port, info)
+        target = Target(host, port, info, fingerprint)
         attempt = 0
         message = "Connecting to $host…"
         start()
@@ -82,11 +83,11 @@ object Session {
     }
 
     private fun start() {
-        val (host, port, info) = target ?: return
+        val (host, port, info, fingerprint) = target ?: return
         displays = emptyList()
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
-        client = StreamClient(app, host, port, info, paired, Bound(generation)).also { it.start() }
+        client = StreamClient(app, host, port, info, paired, Bound(generation), fingerprint).also { it.start() }
     }
 
     private fun setState(s: State) {

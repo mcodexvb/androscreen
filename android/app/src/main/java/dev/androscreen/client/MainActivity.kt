@@ -673,7 +673,13 @@ class MainActivity : Activity(), Session.Ui {
         panel.addView(label("PCs on this network", 13f).apply { typeface = Typeface.DEFAULT_BOLD }, spaced(top = 20f))
         pcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         panel.addView(pcList, spaced(top = 4f))
-        panel.addView(button("Search again") { scan() }, spaced(ViewGroup.LayoutParams.WRAP_CONTENT))
+        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        searchRow.addView(button("Search again") { scan() })
+        searchRow.addView(button("Scan QR code", ACCENT) { scanQr() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = px(8f)
+            })
+        panel.addView(searchRow, spaced(ViewGroup.LayoutParams.WRAP_CONTENT))
 
         panel.addView(label("Or type the PC's address (USB: 127.0.0.1)", 13f).apply { typeface = Typeface.DEFAULT_BOLD },
             spaced(top = 20f))
@@ -784,7 +790,7 @@ class MainActivity : Activity(), Session.Ui {
         stats.text = parts.joinToString("  ·  ")
     }
 
-    private fun connect(host: String, port: Int) {
+    private fun connect(host: String, port: Int, fingerprint: String? = null) {
         if (Session.client != null) return
         askForNotifications()
         val size = screenSize()
@@ -793,7 +799,7 @@ class MainActivity : Activity(), Session.Ui {
             "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi,
             q.maxKbps, q.maxFps)
         lastRtt = -1
-        Session.connect(host, port, info)
+        Session.connect(host, port, info, fingerprint)
     }
 
     /** The connection notification has the Disconnect button; Android 13+ asks first. */
@@ -807,6 +813,60 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     /** Looks for PCs on the network and lists them as buttons. */
+    /**
+     * Scans the QR code in the PC app (Phones tab) with Google's code scanner,
+     * which needs no camera permission, then connects to whichever of the
+     * PC's addresses answers.
+     */
+    private fun scanQr() {
+        val options = com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE)
+            .build()
+        com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { code ->
+                val link = QrLink.parse(code.rawValue.orEmpty())
+                if (link == null) {
+                    Session.toast("That isn't an AndroScreen code. Open AndroScreen on the PC, Phones tab.")
+                } else {
+                    connectFromQr(link)
+                }
+            }
+            .addOnFailureListener { e ->
+                Session.toast("Couldn't open the QR scanner: ${e.message ?: "Google Play services is needed"}")
+            }
+    }
+
+    private fun connectFromQr(link: QrLink) {
+        status.text = "Looking for ${link.name}…"
+        status.setTextColor(TEXT_DIM)
+        Thread {
+            // Try the PC's addresses together and take the first that answers.
+            val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val threads = link.addresses.map { addr ->
+                Thread {
+                    try {
+                        java.net.Socket().use { s ->
+                            Networks.bindTo(this, addr)?.bindSocket(s)
+                            s.connect(java.net.InetSocketAddress(addr, link.port), 2500)
+                            found.compareAndSet(null, addr)
+                        }
+                    } catch (ignored: Exception) {}
+                }.also { it.start() }
+            }
+            threads.forEach { it.join() }
+            val host = found.get()
+            runOnUiThread {
+                if (host == null) {
+                    status.text = "Couldn't reach ${link.name}. Make sure AndroScreen is sharing on the PC and both are on the same Wi-Fi or hotspot."
+                    status.setTextColor(Color.rgb(252, 165, 165))
+                } else if (Session.state == Session.State.IDLE) {
+                    hostField.setText(host)
+                    connect(host, link.port, link.fingerprint)
+                }
+            }
+        }.start()
+    }
+
     private fun scan() {
         pcList.removeAllViews()
         pcList.addView(label("Searching…"))

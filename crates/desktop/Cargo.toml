@@ -23,3 +23,5 @@ tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2.7"
 tauri-plugin-single-instance = "2.5"
 rfd = "0.15"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+if-addrs = "0.16.0"

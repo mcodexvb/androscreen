@@ -70,3 +70,7 @@ footer { padding: 6px 24px 12px; color: var(--muted); font-size: 12px; }
   padding: 12px; margin: 8px 0 12px; border-radius: 10px; background: var(--bg); }
 .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .usb-note { margin-top: 4px; font-size: 12px; }
+
+.qr-box { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
+.qr-box.hidden { display: none; }
+#qr svg { width: 168px; height: 168px; border-radius: 8px; display: block; }

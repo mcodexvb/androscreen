@@ -11,8 +11,8 @@ android {
         applicationId = "dev.androscreen.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.3.2"
+        versionCode = 7
+        versionName = "0.3.3"
     }
 
     signingConfigs {
@@ -46,5 +46,7 @@ kotlin {
 }
 
 dependencies {
+    // Google's QR scanner UI (runs in Play services; no camera permission).
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     testImplementation("junit:junit:4.13.2")
 }
