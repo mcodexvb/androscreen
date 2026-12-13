@@ -70,11 +70,68 @@ impl Drop for VirtualMonitor {
         if self.keep {
             return;
         }
+        // Take it off the desktop first: the driver may bring a monitor back
+        // when it restarts, and Windows would keep extending onto it (an
+        // invisible screen the mouse and new windows can wander into).
+        detach_all();
         match send_command("SETDISPLAYCOUNT 0") {
-            Ok(()) => log::info!("virtual monitor removed"),
+            Ok(()) => log::info!("asked the driver to remove the virtual monitor"),
             Err(e) => log::warn!("could not remove the virtual monitor: {e:#}"),
         }
+        // Catch a monitor that the driver re-creates while restarting.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(500));
+            detach_all();
+        }
+        match classify(&list_adapters()) {
+            Vdd::Ready(name) => log::warn!(
+                "the virtual monitor {name} is still part of the desktop; press Win+P and \
+                 choose \"PC screen only\" to remove it"
+            ),
+            Vdd::Cloned => log::warn!(
+                "Windows is duplicating a screen onto a virtual monitor the driver kept; press \
+                 Win+P and choose \"PC screen only\" (or Extend) to stop it"
+            ),
+            _ => log::info!("virtual monitor removed"),
+        }
     }
+}
+
+/// Takes every Virtual Display Driver display off the desktop. Other
+/// displays are not touched.
+fn detach_all() {
+    let attached: Vec<String> = list_adapters()
+        .into_iter()
+        .filter(|a| a.attached && is_vdd_adapter(a))
+        .map(|a| a.name)
+        .collect();
+    if attached.is_empty() {
+        return;
+    }
+    for device in &attached {
+        log::info!("taking the virtual monitor {device} off the desktop");
+        let name = wide(device);
+        // A 0x0 mode at the origin is how Windows detaches a display.
+        let dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmFields: DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+            ..Default::default()
+        };
+        let r = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            log::debug!("detaching {device} failed (code {})", r.0);
+        }
+    }
+    unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
 }
 
 fn settings_path() -> PathBuf {

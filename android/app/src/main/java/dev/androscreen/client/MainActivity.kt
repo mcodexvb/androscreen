@@ -51,8 +51,22 @@ class MainActivity : Activity(), StreamClient.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Draw under the status and navigation bars (and any camera cutout), so
+        // the video can use every pixel once the bars are hidden.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         buildUi()
         setContentView(root)
+        // Re-fit the video whenever the available area changes (bars hidden, rotation).
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+            if (videoWidth > 0 && (r - l != or_ - ol || b - t != ob - ot)) root.post { layoutSurface() }
+        }
         scan()
     }
 
