@@ -72,6 +72,24 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v6
+      # Sign with the private key when the repository has it, so nobody else
+      # can make an APK that installs over ours. Without the secrets (forks)
+      # the committed debug key is used.
+      - name: Signing key
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROSCREEN_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROSCREEN_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/androscreen.jks"
+            echo "ANDROSCREEN_KEYSTORE=$RUNNER_TEMP/androscreen.jks" >> "$GITHUB_ENV"
+            echo "::add-mask::$KEYSTORE_PASSWORD"
+            echo "ANDROSCREEN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "Signing with the private key"
+          else
+            echo "::warning::No signing secrets; this APK is signed with the public debug key"
+          fi
       # Maven Central sometimes answers 429 (rate limit) while resolving the
       # Gradle classpath; wait and try again before failing the job.
       - name: Build and test

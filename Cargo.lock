@@ -106,6 +106,7 @@ dependencies = [
  "openh264-sys2",
  "png 0.17.16",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

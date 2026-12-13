@@ -107,6 +107,11 @@ pub struct Args {
     #[arg(long)]
     pub forget_paired: bool,
 
+    /// Optional password a new phone must enter to pair (in addition to
+    /// both sides confirming the code). Paired phones don't need it again.
+    #[arg(long, env = "ANDROSCREEN_PAIR_PASSWORD", hide_env_values = true)]
+    pub pair_password: Option<String>,
+
     /// Path to adb, if it is not on PATH.
     #[arg(long, default_value = "adb")]
     pub adb_path: String,

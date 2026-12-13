@@ -992,23 +992,38 @@ class MainActivity : Activity(), Session.Ui {
 
     // --- pairing (called on the connection thread) ---
 
-    override fun confirmPairing(code: String, identityChanged: Boolean): Boolean {
-        val answer = SynchronousQueue<Boolean>()
+    override fun confirmPairing(code: String, identityChanged: Boolean, needsPassword: Boolean): String? {
+        // An empty Optional can't go through a SynchronousQueue; use a list.
+        val answer = SynchronousQueue<List<String>>()
         runOnUiThread {
             val warning = if (identityChanged) {
                 "\n\nWarning: a different PC used to answer at this address. Only continue if you reinstalled AndroScreen on it."
             } else ""
-            AlertDialog.Builder(this)
+            val password = if (needsPassword) EditText(this).apply {
+                hint = "PC password"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSingleLine = true
+            } else null
+            val builder = AlertDialog.Builder(this)
                 .setTitle("Pair with this PC?")
-                .setMessage("Check that the PC shows the same code:\n\n$code$warning")
+                .setMessage(
+                    "Check that the PC shows the same code:\n\n$code$warning" +
+                        if (needsPassword) "\n\nThis PC also asks for its pairing password." else ""
+                )
                 .setCancelable(false)
-                .setPositiveButton("Codes match") { _, _ -> answer.offer(true) }
-                .setNegativeButton("Cancel") { _, _ -> answer.offer(false) }
-                .show()
+                .setPositiveButton("Codes match") { _, _ -> answer.offer(listOf(password?.text?.toString().orEmpty())) }
+                .setNegativeButton("Cancel") { _, _ -> answer.offer(emptyList()) }
+            if (password != null) {
+                builder.setView(FrameLayout(this).apply {
+                    setPadding(px(24f), px(8f), px(24f), 0)
+                    addView(password)
+                })
+            }
+            builder.show()
                 .findViewById<TextView>(android.R.id.message)?.textSize = 22f
             status.text = "Confirm the code on both the tablet and the PC"
         }
-        return answer.poll(130, TimeUnit.SECONDS) ?: false
+        return answer.poll(130, TimeUnit.SECONDS)?.firstOrNull()
     }
 
     // --- input mode ---

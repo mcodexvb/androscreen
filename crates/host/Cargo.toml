@@ -12,7 +12,7 @@ path = "src/main.rs"
 androscreen-protocol = { path = "../protocol" }
 camshare = { package = "androscreen-camshare", path = "../camshare" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 log = "0.4"
 env_logger = "0.11"
 openh264 = "0.9"
@@ -21,6 +21,7 @@ socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 getrandom = "0.3"
+ring = "0.17"
 sha2 = "0.11"
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +44,7 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

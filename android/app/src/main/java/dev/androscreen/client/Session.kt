@@ -22,7 +22,7 @@ object Session {
         fun onVideoSize(width: Int, height: Int)
         fun onRoundTrip(ms: Long)
         /** Blocks the connection thread until the user answers. Called off the main thread. */
-        fun confirmPairing(code: String, identityChanged: Boolean): Boolean
+        fun confirmPairing(code: String, identityChanged: Boolean, needsPassword: Boolean): String?
         /** The app in front on the PC changed. */
         fun onAppContext(previous: AppTools.Context?, now: AppTools.Context) {}
     }
@@ -178,8 +178,8 @@ object Session {
     private class Bound(val gen: Int) : StreamClient.Listener {
         private fun current() = gen == generation && client != null
 
-        override fun confirmPairing(code: String, identityChanged: Boolean): Boolean =
-            ui?.confirmPairing(code, identityChanged) ?: false
+        override fun confirmPairing(code: String, identityChanged: Boolean, needsPassword: Boolean): String? =
+            ui?.confirmPairing(code, identityChanged, needsPassword)
 
         override fun onPaired(hostName: String) {
             main.post { if (current()) { message = "Paired with $hostName"; ui?.onStateChanged() } }

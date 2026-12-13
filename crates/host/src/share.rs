@@ -39,11 +39,23 @@ pub fn safe_file_name(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
+    // Windows ignores trailing spaces before the extension, so "CON .txt"
+    // is the console device too.
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.chars().count() == 4
+        && stem
+            .chars()
+            .nth(3)
+            .is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)));
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." || reserved {
         format!("file-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
     } else {
@@ -75,6 +87,10 @@ struct Incoming {
     received: u64,
 }
 
+/// Files from the phone that may be arriving at once. More are refused, so
+/// a misbehaving phone can't exhaust the PC's file handles.
+const MAX_INCOMING: usize = 8;
+
 /// Files arriving from the phone.
 pub struct FileReceiver {
     dir: PathBuf,
@@ -90,11 +106,25 @@ impl FileReceiver {
     }
 
     pub fn offer(&mut self, o: FileOffer) -> Result<()> {
+        if self.files.len() >= MAX_INCOMING && !self.files.contains_key(&o.id) {
+            anyhow::bail!("too many files at once; send fewer");
+        }
+        if let Some(old) = self.files.remove(&o.id) {
+            // Same id offered again: drop the half-written first one.
+            drop(old.file);
+            let _ = std::fs::remove_file(&old.path);
+        }
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let name = safe_file_name(&o.name);
         let path = unique_path(&self.dir, &name);
-        let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        // create_new: never overwrite a file that appeared since unique_path looked.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        mark_from_internet(&path);
         log::info!("receiving \"{name}\" ({} bytes)", o.size);
         self.files.insert(
             o.id,
@@ -154,6 +184,23 @@ struct Outgoing {
     announced: bool,
     name: String,
     size: u64,
+}
+
+/// Tags a received file with the "Mark of the Web", as browsers do for
+/// downloads, so Windows SmartScreen and Office Protected View check it
+/// before it is opened. Without it, a program or shortcut sent from the
+/// phone would run without any warning. Best effort (needs NTFS).
+fn mark_from_internet(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(&ads, b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+            log::debug!("could not mark {} as downloaded: {e}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Files going to the phone, sent a few chunks at a time between video
@@ -272,6 +319,9 @@ impl ClipboardSync {
             }
             *next = Instant::now() + Self::POLL;
         }
+        if marked_private() {
+            return None;
+        }
         let text = read_clipboard()?;
         let mut last = self.last.lock().unwrap();
         if text == *last || text.is_empty() || text.len() > Self::MAX {
@@ -292,6 +342,31 @@ impl ClipboardSync {
             Err(e) => log::warn!("could not set the clipboard: {e}"),
         }
     }
+}
+
+/// True when the app that copied asked clipboard tools to leave the content
+/// alone, as password managers do for passwords. Windows' own cloud
+/// clipboard honours these markers; sending a password to the phone would be
+/// the same kind of sync, so we skip it too.
+fn marked_private() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::DataExchange::{
+            IsClipboardFormatAvailable, RegisterClipboardFormatW,
+        };
+        let markers = [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanUploadToCloudClipboard"),
+            w!("Clipboard Viewer Ignore"),
+        ];
+        markers.into_iter().any(|m| unsafe {
+            let format = RegisterClipboardFormatW(m);
+            format != 0 && IsClipboardFormatAvailable(format).is_ok()
+        })
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn read_clipboard() -> Option<String> {
@@ -335,6 +410,10 @@ mod tests {
         assert!(safe_file_name("CON.txt").starts_with("file-"));
         assert!(safe_file_name("..").starts_with("file-"));
         assert_eq!(safe_file_name("photo.jpg. "), "photo.jpg");
+        assert!(safe_file_name("con .txt").starts_with("file-"));
+        assert!(safe_file_name("CONOUT$").starts_with("file-"));
+        assert!(safe_file_name("com¹.log").starts_with("file-"));
+        assert_eq!(safe_file_name("COM10.txt"), "COM10.txt");
     }
 
     #[test]
@@ -365,6 +444,24 @@ mod tests {
             std::fs::read(dir.join("dst").join("data.bin")).unwrap(),
             content
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn too_many_files_at_once_are_refused() {
+        let dir = std::env::temp_dir().join(format!("androscreen-many-{}", std::process::id()));
+        let mut rx = FileReceiver::new(dir.clone());
+        for id in 0..MAX_INCOMING as u32 {
+            let name = format!("f{id}.txt");
+            rx.offer(FileOffer { id, name, size: 1 }).unwrap();
+        }
+        let extra = FileOffer {
+            id: 99,
+            name: "x.txt".into(),
+            size: 1,
+        };
+        assert!(rx.offer(extra).is_err());
+        drop(rx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
