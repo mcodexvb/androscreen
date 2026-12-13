@@ -15,6 +15,7 @@ pub mod service;
 mod tls;
 
 pub use capture::list_displays;
+pub use rustls::ServerConfig as TlsServerConfig;
 pub use tls::server_config;
 
 use clap::{Parser, ValueEnum};

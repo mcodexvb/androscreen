@@ -25,6 +25,7 @@ pub fn config_dir() -> Result<PathBuf> {
     }))
 }
 
+#[derive(Clone)]
 pub struct Identity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,

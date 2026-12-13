@@ -6,3 +6,4 @@ android/local.properties
 android/.idea/
 *.iml
 .DS_Store
+crates/desktop/gen/

@@ -36,6 +36,7 @@ fn main() -> Result<()> {
 
     if args.adb {
         adb::reverse(&args.adb_path, args.port)?;
+        log::info!("USB ready: open the app on the phone and tap Connect");
     }
 
     let host = server::Host {

@@ -1,0 +1,464 @@
+//! AndroScreen desktop app: runs the host in the background with a tray
+//! icon, a settings window, and a pairing dialog.
+
+// No console window in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod approver;
+mod logger;
+mod settings;
+
+use androscreen_host::approve::Approver;
+use androscreen_host::identity::{config_dir, Identity, PairedDevices};
+use androscreen_host::server::Host;
+use androscreen_host::service::{Event, Observer, Service};
+use androscreen_host::{adb, list_displays, server_config, Args, TlsServerConfig};
+use approver::{GuiApprover, PairingRequest};
+use clap::Parser;
+use serde::Serialize;
+use settings::Settings;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+/// Live status shown in the window and the tray.
+#[derive(Debug, Clone, Default, Serialize)]
+struct Status {
+    /// The person turned sharing on.
+    sharing: bool,
+    /// The host is listening for phones.
+    listening: bool,
+    port: u16,
+    /// Connected phone, if any.
+    device: Option<String>,
+    width: u32,
+    height: u32,
+    extend: bool,
+    fps: f64,
+    kbps: f64,
+    /// Why sharing stopped or the last session failed.
+    error: Option<String>,
+    /// USB (adb reverse) state: None = off, Some(Ok) / Some(Err(message)).
+    usb: Option<Result<(), String>>,
+}
+
+struct App {
+    dir: PathBuf,
+    identity: Identity,
+    tls: Arc<TlsServerConfig>,
+    paired: Arc<PairedDevices>,
+    approver: Arc<GuiApprover>,
+    settings: Mutex<Settings>,
+    service: Mutex<Option<Service>>,
+    status: Mutex<Status>,
+    toggle_item: Mutex<Option<MenuItem<Wry>>>,
+}
+
+#[derive(Serialize)]
+struct PairedView {
+    name: String,
+    paired_at: u64,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    version: &'static str,
+    pc_name: String,
+    fingerprint: String,
+    windows: bool,
+    settings: Settings,
+    status: Status,
+    paired: Vec<PairedView>,
+    displays: Vec<String>,
+    autostart: bool,
+    pairing: Option<PairingRequest>,
+    log: Vec<String>,
+}
+
+fn changed(app: &AppHandle) {
+    let _ = app.emit("changed", ());
+    refresh_tray(app);
+}
+
+fn refresh_tray(app: &AppHandle) {
+    let state = app.state::<App>();
+    let status = state.status.lock().unwrap().clone();
+    let tip = match (&status.device, status.sharing, status.listening) {
+        (Some(d), _, _) => format!("AndroScreen: connected to {d}"),
+        (None, true, true) => "AndroScreen: waiting for a phone".to_string(),
+        (None, true, false) => "AndroScreen: not running (see the window)".to_string(),
+        (None, false, _) => "AndroScreen: sharing is off".to_string(),
+    };
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(&tip));
+    }
+    if let Some(item) = state.toggle_item.lock().unwrap().as_ref() {
+        let _ = item.set_text(if status.sharing {
+            "Stop sharing"
+        } else {
+            "Start sharing"
+        });
+    };
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Feeds host events into the status.
+struct StatusObserver(AppHandle);
+
+impl Observer for StatusObserver {
+    fn event(&self, event: Event) {
+        let app = &self.0;
+        let state = app.state::<App>();
+        {
+            let mut s = state.status.lock().unwrap();
+            match event {
+                Event::Listening { port, .. } => {
+                    s.listening = true;
+                    s.port = port;
+                }
+                Event::Pairing { .. } => {}
+                Event::Connected {
+                    device,
+                    width,
+                    height,
+                    extend,
+                } => {
+                    s.device = Some(device);
+                    s.width = width;
+                    s.height = height;
+                    s.extend = extend;
+                    s.fps = 0.0;
+                    s.kbps = 0.0;
+                    s.error = None;
+                }
+                Event::Stats { fps, kbps } => {
+                    s.fps = fps;
+                    s.kbps = kbps;
+                }
+                Event::Disconnected { error, .. } => {
+                    s.device = None;
+                    s.fps = 0.0;
+                    s.kbps = 0.0;
+                    if error.is_some() {
+                        s.error = error;
+                    }
+                }
+                Event::Stopped => s.listening = false,
+            }
+        }
+        changed(app);
+    }
+}
+
+fn start_sharing(app: &AppHandle) {
+    let state = app.state::<App>();
+    let settings = state.settings.lock().unwrap().clone();
+    let mut service = state.service.lock().unwrap();
+    if let Some(old) = service.take() {
+        old.stop();
+    }
+    {
+        let mut s = state.status.lock().unwrap();
+        *s = Status {
+            sharing: true,
+            ..Status::default()
+        };
+    }
+    let result = Args::try_parse_from(settings.host_args())
+        .map_err(anyhow::Error::from)
+        .and_then(|args| {
+            let host = Host {
+                identity: state.identity.clone(),
+                paired: state.paired.clone(),
+                tls: state.tls.clone(),
+                approver: state.approver.clone() as Arc<dyn Approver>,
+            };
+            Service::start(args, host, Arc::new(StatusObserver(app.clone())))
+        });
+    match result {
+        Ok(s) => *service = Some(s),
+        Err(e) => {
+            log::error!("could not start sharing: {e:#}");
+            state.status.lock().unwrap().error = Some(format!("{e:#}"));
+        }
+    }
+    drop(service);
+    if settings.usb {
+        let app = app.clone();
+        std::thread::spawn(move || check_usb(&app));
+    }
+    changed(app);
+}
+
+fn stop_sharing(app: &AppHandle) {
+    let state = app.state::<App>();
+    if let Some(s) = state.service.lock().unwrap().take() {
+        s.stop();
+    }
+    *state.status.lock().unwrap() = Status::default();
+    changed(app);
+}
+
+/// Sets up `adb reverse` if a phone is plugged in. Cheap enough to repeat
+/// every few seconds, so plugging the cable in later just works.
+fn check_usb(app: &AppHandle) {
+    let state = app.state::<App>();
+    let settings = state.settings.lock().unwrap().clone();
+    let (sharing, connected) = {
+        let s = state.status.lock().unwrap();
+        (s.sharing && s.listening, s.device.is_some())
+    };
+    if !sharing || !settings.usb || connected {
+        return;
+    }
+    let result = adb::reverse(&settings.adb_path, settings.port).map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("could not run") {
+            "adb was not found. Install Android platform-tools or set its path.".to_string()
+        } else {
+            "No phone on USB (plug it in and allow USB debugging).".to_string()
+        }
+    });
+    let mut s = state.status.lock().unwrap();
+    if s.usb != Some(result.clone()) {
+        if result.is_ok() {
+            log::info!("phone found on USB; it can connect now");
+        }
+        s.usb = Some(result);
+        drop(s);
+        changed(app);
+    }
+}
+
+#[tauri::command]
+fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
+    let fp = state.identity.fingerprint_hex().to_uppercase();
+    let fingerprint = fp
+        .as_bytes()
+        .chunks(4)
+        .take(8)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Snapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        pc_name: state.identity.name.clone(),
+        fingerprint,
+        windows: cfg!(windows),
+        settings: state.settings.lock().unwrap().clone(),
+        status: state.status.lock().unwrap().clone(),
+        paired: state
+            .paired
+            .list()
+            .into_iter()
+            .map(|d| PairedView {
+                name: d.name,
+                paired_at: d.paired_at,
+            })
+            .collect(),
+        displays: list_displays().unwrap_or_default(),
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        pairing: state.approver.pending(),
+        log: logger::recent(),
+    }
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<'_, App>, settings: Settings) -> Result<(), String> {
+    settings.save(&state.dir).map_err(|e| format!("{e:#}"))?;
+    let restart = {
+        let mut current = state.settings.lock().unwrap();
+        let differs = *current != settings;
+        *current = settings;
+        differs && state.status.lock().unwrap().sharing
+    };
+    if restart {
+        log::info!("settings changed; restarting sharing");
+        start_sharing(&app);
+    } else {
+        changed(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_sharing(app: AppHandle, on: bool) {
+    if on {
+        start_sharing(&app);
+    } else {
+        stop_sharing(&app);
+    }
+}
+
+#[tauri::command]
+fn remove_paired(app: AppHandle, state: State<'_, App>, index: usize) -> Result<(), String> {
+    if let Some(name) = state.paired.remove(index).map_err(|e| format!("{e:#}"))? {
+        log::info!("unpaired \"{name}\"");
+    }
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn answer_pairing(state: State<'_, App>, id: u64, accept: bool) {
+    state.approver.answer(id, accept);
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    let al = app.autolaunch();
+    let r = if on { al.enable() } else { al.disable() };
+    r.map_err(|e| e.to_string())?;
+    changed(&app);
+    Ok(())
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open AndroScreen", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "Stop sharing", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open, &toggle, &sep, &quit])?;
+    *app.state::<App>().toggle_item.lock().unwrap() = Some(toggle);
+    let mut builder = TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("AndroScreen")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_window(app),
+            "toggle" => {
+                let sharing = app.state::<App>().status.lock().unwrap().sharing;
+                let app = app.clone();
+                // Stopping can take a moment; keep the menu responsive.
+                std::thread::spawn(move || {
+                    if sharing {
+                        stop_sharing(&app)
+                    } else {
+                        start_sharing(&app)
+                    }
+                });
+            }
+            "quit" => {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    // Ends the session cleanly so the virtual monitor goes away.
+                    stop_sharing(&app);
+                    app.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let dir = match config_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("AndroScreen: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    logger::init(&dir);
+    log::info!("AndroScreen {} starting", env!("CARGO_PKG_VERSION"));
+    let start_hidden = std::env::args().any(|a| a == "--minimized");
+
+    let setup_dir = dir.clone();
+    let result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app)
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_settings,
+            set_sharing,
+            remove_paired,
+            answer_pairing,
+            set_autostart
+        ])
+        .setup(move |app| {
+            let dir = setup_dir;
+            let identity = Identity::load_or_create(&dir)?;
+            let tls = server_config(&identity)?;
+            let paired = Arc::new(PairedDevices::load(&dir)?);
+            let handle = app.handle().clone();
+            let approver = Arc::new(GuiApprover::new(move |req| {
+                if req.is_some() {
+                    show_window(&handle);
+                    if let Some(w) = handle.get_webview_window("main") {
+                        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+                    }
+                }
+                changed(&handle);
+            }));
+            let settings = Settings::load(&dir);
+            let share_now = settings.start_sharing_on_launch;
+            app.manage(App {
+                dir,
+                identity,
+                tls,
+                paired,
+                approver,
+                settings: Mutex::new(settings),
+                service: Mutex::new(None),
+                status: Mutex::new(Status::default()),
+                toggle_item: Mutex::new(None),
+            });
+            build_tray(app.handle())?;
+            if share_now {
+                start_sharing(app.handle());
+            } else {
+                refresh_tray(app.handle());
+            }
+            if !start_hidden {
+                show_window(app.handle());
+            }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                check_usb(&handle);
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps AndroScreen running in the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        log::error!("AndroScreen failed: {e}");
+        std::process::exit(1);
+    }
+}

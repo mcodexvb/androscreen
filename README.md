@@ -11,7 +11,8 @@ PC by touching the phone. Windows first, Linux later.
 | 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | done |
 | 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | done |
 | 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | done |
-| 4. Secure Wi-Fi | TLS encryption, one-time pairing with a 6-digit code, LAN discovery | **this release** |
+| 4. Secure Wi-Fi | TLS encryption, one-time pairing with a 6-digit code, LAN discovery | done |
+| Desktop app | Windows installer, tray icon, pairing dialog, settings, start with Windows | **this release** |
 | 5. Several phones | Third screen and beyond | planned |
 | 6. Linux host | PipeWire capture, uinput touch | planned |
 
@@ -19,11 +20,30 @@ PC by touching the phone. Windows first, Linux later.
 
 ```
 crates/protocol   wire protocol shared by host and phone (Rust, mirrored in Kotlin)
-crates/host       PC app: capture (DXGI Desktop Duplication), H.264 encode, TCP server
+crates/host       PC host library + `androscreen` command-line tool: capture (DXGI Desktop
+                  Duplication), H.264 encode, TLS server, touch injection, virtual monitor
+crates/desktop    AndroScreen desktop app (Tauri 2): tray icon, settings window, pairing dialog
 android/          phone app: connects, decodes with MediaCodec, sends touch events
 ```
 
-## Try it (Windows + USB)
+## Desktop app (Windows)
+
+Install `AndroScreen-setup.exe` (from a release or the `androscreen-desktop` CI
+artifact). AndroScreen starts sharing right away and lives in the system tray:
+
+- **Closing the window** keeps it running in the tray; **Quit** in the tray menu exits.
+- **Display**: second screen (needs the Virtual Display Driver) or mirror, frame rate,
+  quality, and whether touch and pen on the phone control the PC.
+- **Connection**: Wi-Fi, LAN discovery, USB (keeps `adb reverse` set up and picks up a
+  phone as soon as it is plugged in), and **Start with Windows** (starts in the tray).
+- **Paired phones**: see and remove phones. A new phone gets a pairing dialog with the
+  6-digit code; after 3 refused requests in 2 minutes new requests are ignored for a minute.
+- **Activity**: the log, also saved to `%APPDATA%\AndroScreen\androscreen.log`.
+
+Settings live in `%APPDATA%\AndroScreen\settings.json`, next to the PC's identity and
+paired phones, which the command-line tool shares.
+
+## Try it from the command line (Windows + USB)
 
 1. On the phone, enable **Developer options → USB debugging** and plug it in.
    `adb devices` should list it.
@@ -106,6 +126,14 @@ PC app (stable Rust):
 ```
 cargo build --release          # target/release/androscreen(.exe)
 cargo test
+```
+
+Desktop app (also needs Node.js for the installer; on Linux the WebKitGTK and
+appindicator development packages):
+
+```
+cargo build -p androscreen-desktop
+cd crates/desktop && npx @tauri-apps/cli@2 build --bundles nsis   # Windows installer
 ```
 
 Screen capture is Windows-only for now; on Linux the host runs with
