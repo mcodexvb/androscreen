@@ -188,8 +188,12 @@ Open the menu on the tablet and tap **Share > Camera to PC** or **Mic to PC**.
 They only start from a tap on the tablet; the PC can't turn them on.
 
 - **Camera:** apps on the PC (Teams, Zoom, the Camera app, OBS) see
-  **AndroScreen Camera**. It needs Windows 11 and a one-time setup: in the PC
-  app, open **Display** and click **Set up camera** (one admin prompt). The
+  **AndroScreen Camera**. It needs a one-time setup: in the PC app, open
+  **Display** and click **Set up camera** (one admin prompt). On Windows 11 it is
+  a system virtual camera that every app sees, including the Camera app. On
+  Windows 10 it is a DirectShow camera, which Zoom, Teams, Chrome, Edge, OBS and
+  most desktop apps see; the built-in Camera app and other Store apps don't, and
+  neither do 32-bit apps. The
   camera part is installed in `C:\Program Files\AndroScreen`, so ordinary
   programs can't replace what Windows' camera service loads. When the tablet
   camera is off, the camera shows a dark picture.

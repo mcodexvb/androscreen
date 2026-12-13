@@ -22,10 +22,13 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 
 use super::{CameraSink, MicSink, MAX_AUDIO_MS, PREBUFFER_MS};
 
-const SETUP_HINT: &str = "The PC needs a one-time camera setup: open AndroScreen on the PC, go to Settings and click \"Set up camera\".";
+const SETUP_HINT: &str = "The PC needs a one-time camera setup: open AndroScreen on the PC, go to Display and click \"Set up camera\".";
 const REGDB_E_CLASSNOTREG: HRESULT = HRESULT(0x8004_0154_u32 as i32);
 
 /// Shared memory the virtual camera reads from.
@@ -121,11 +124,19 @@ type CreateVirtualCamera = unsafe extern "system" fn(
 
 /// Registers "AndroScreen Camera" for this user until the connection ends.
 /// Looked up at run time: the function only exists on Windows 11.
-fn create_virtual_camera() -> Result<IMFVirtualCamera, String> {
-    let lib = unsafe { LoadLibraryW(w!("mfsensorgroup.dll")) }
-        .map_err(|_| "The tablet camera needs Windows 11.".to_string())?;
-    let f = unsafe { GetProcAddress(lib, s!("MFCreateVirtualCamera")) }
-        .ok_or_else(|| "The tablet camera needs Windows 11.".to_string())?;
+/// Returns Ok(None) on Windows 10, where apps find the camera through its
+/// DirectShow registration instead.
+fn create_virtual_camera() -> Result<Option<IMFVirtualCamera>, String> {
+    let Some(f) = (unsafe { LoadLibraryW(w!("mfsensorgroup.dll")) })
+        .ok()
+        .and_then(|lib| unsafe { GetProcAddress(lib, s!("MFCreateVirtualCamera")) })
+    else {
+        return if directshow_registered() {
+            Ok(None)
+        } else {
+            Err(SETUP_HINT.into())
+        };
+    };
     let create: CreateVirtualCamera = unsafe { std::mem::transmute(f) };
     let name: Vec<u16> = camshare::FRIENDLY_NAME.encode_utf16().chain([0]).collect();
     let clsid: Vec<u16> = camshare::CLSID.encode_utf16().chain([0]).collect();
@@ -150,7 +161,7 @@ fn create_virtual_camera() -> Result<IMFVirtualCamera, String> {
         .map_err(|e| format!("Could not add the AndroScreen camera: {e}"))?;
     let cam = unsafe { IMFVirtualCamera::from_raw(raw) };
     match unsafe { cam.Start(None) } {
-        Ok(()) => Ok(cam),
+        Ok(()) => Ok(Some(cam)),
         Err(e) if e.code() == REGDB_E_CLASSNOTREG => Err(SETUP_HINT.into()),
         Err(e) => {
             unsafe {
@@ -161,11 +172,41 @@ fn create_virtual_camera() -> Result<IMFVirtualCamera, String> {
     }
 }
 
+/// The camera's DirectShow filter is registered (the one-time setup ran).
+fn directshow_registered() -> bool {
+    let path: Vec<u16> = format!(
+        "SOFTWARE\\Classes\\CLSID\\{}\\InprocServer32",
+        camshare::CLSID_DSHOW
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    let mut key = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_ok();
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+    }
+    ok
+}
+
 #[derive(Default)]
 pub struct VirtualCamera {
     mf: bool,
     mapping: Option<Mapping>,
     camera: Option<IMFVirtualCamera>,
+    /// Windows 10: apps open the DirectShow camera themselves.
+    directshow: bool,
 }
 
 impl CameraSink for VirtualCamera {
@@ -173,7 +214,7 @@ impl CameraSink for VirtualCamera {
         if self.mapping.is_none() {
             self.mapping = Some(Mapping::create()?);
         }
-        if self.camera.is_none() {
+        if self.camera.is_none() && !self.directshow {
             if !self.mf {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -182,7 +223,10 @@ impl CameraSink for VirtualCamera {
                 }
                 self.mf = true;
             }
-            self.camera = Some(create_virtual_camera()?);
+            match create_virtual_camera()? {
+                Some(cam) => self.camera = Some(cam),
+                None => self.directshow = true,
+            }
         }
         Ok(())
     }

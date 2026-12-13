@@ -11,6 +11,8 @@
 //! a panic, because a crash would take down Windows' camera service.
 
 #[cfg(windows)]
+mod dshow;
+#[cfg(windows)]
 mod source;
 
 #[cfg(windows)]
@@ -18,3 +20,16 @@ pub use source::CLSID_ANDROSCREEN_CAMERA;
 
 /// The CLSID as text, as `MFCreateVirtualCamera` wants it.
 pub const CLSID_STRING: &str = androscreen_camshare::CLSID;
+
+/// Whether this Windows has `MFCreateVirtualCamera` (Windows 11 and later).
+#[cfg(windows)]
+pub fn has_virtual_camera_api() -> bool {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        match LoadLibraryW(w!("mfsensorgroup.dll")) {
+            Ok(lib) => GetProcAddress(lib, s!("MFCreateVirtualCamera")).is_some(),
+            Err(_) => false,
+        }
+    }
+}

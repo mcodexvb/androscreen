@@ -40,7 +40,7 @@ fn hr_set_not_found() -> windows::core::Error {
 }
 
 /// Turns a panic into an error instead of unwinding into Windows.
-fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| Err(windows::Win32::Foundation::E_UNEXPECTED.into()))
 }
@@ -57,7 +57,10 @@ unsafe impl Send for Shared {}
 impl Shared {
     fn open() -> Option<Self> {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
-        for name in camshare::names(session) {
+        // Local\ first: inside an app (DirectShow) that is this user's session.
+        let names =
+            std::iter::once(format!("Local\\{}", camshare::NAME)).chain(camshare::names(session));
+        for name in names {
             let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
             let handle =
                 match unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(wide.as_ptr())) } {
@@ -87,13 +90,14 @@ impl Drop for Shared {
 }
 
 /// Fills `out` with the latest tablet picture, or the placeholder.
-struct Frames {
+#[derive(Default)]
+pub(crate) struct Frames {
     shared: Option<Shared>,
     last_try: Option<Instant>,
 }
 
 impl Frames {
-    fn fill(&mut self, out: &mut [u8]) {
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
         if self.shared.is_none() && self.last_try.is_none_or(|t| t.elapsed().as_millis() > 1000) {
             self.last_try = Some(Instant::now());
             self.shared = Shared::open();
@@ -563,7 +567,9 @@ impl IKsControl_Impl for Source_Impl {
 // ---------- COM plumbing ----------
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    dshow: bool,
+}
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(
@@ -580,8 +586,11 @@ impl IClassFactory_Impl for Factory_Impl {
             if outer.is_some() {
                 return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
             }
-            let source = Source::create()?;
             OBJECTS.fetch_add(1, Ordering::SeqCst);
+            if self.dshow {
+                return crate::dshow::Filter::create()?.query(&*riid, out).ok();
+            }
+            let source = Source::create()?;
             source.query(&*riid, out).ok()
         })
     }
@@ -614,10 +623,11 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
     *out = std::ptr::null_mut();
-    if *clsid != CLSID_ANDROSCREEN_CAMERA {
+    let dshow = *clsid == crate::dshow::CLSID_ANDROSCREEN_DSHOW;
+    if *clsid != CLSID_ANDROSCREEN_CAMERA && !dshow {
         return windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE;
     }
-    let factory: IClassFactory = Factory.into();
+    let factory: IClassFactory = Factory { dshow }.into();
     factory.query(&*riid, out)
 }
 
@@ -627,8 +637,8 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE
 }
 
-fn clsid_key() -> Vec<u16> {
-    format!("SOFTWARE\\Classes\\CLSID\\{}", crate::CLSID_STRING)
+fn clsid_key_for(clsid: &str) -> Vec<u16> {
+    format!("SOFTWARE\\Classes\\CLSID\\{clsid}")
         .encode_utf16()
         .chain(Some(0))
         .collect()
@@ -682,17 +692,26 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
             return Err(windows::core::Error::from_thread());
         }
         let dll = String::from_utf16_lossy(&path[..n]);
-        let base = clsid_key();
-        let key = create_key(&base)?;
-        set_string(key, None, "AndroScreen Camera")?;
-        let _ = windows::Win32::System::Registry::RegCloseKey(key);
-        let mut inproc: Vec<u16> = base[..base.len() - 1].to_vec();
-        inproc.extend("\\InprocServer32".encode_utf16());
-        inproc.push(0);
-        let key = create_key(&inproc)?;
-        set_string(key, None, &dll)?;
-        set_string(key, Some("ThreadingModel"), "Both")?;
-        let _ = windows::Win32::System::Registry::RegCloseKey(key);
+        for clsid in [crate::CLSID_STRING, camshare::CLSID_DSHOW] {
+            let base = clsid_key_for(clsid);
+            let key = create_key(&base)?;
+            set_string(key, None, camshare::FRIENDLY_NAME)?;
+            let _ = windows::Win32::System::Registry::RegCloseKey(key);
+            let mut inproc: Vec<u16> = base[..base.len() - 1].to_vec();
+            inproc.extend("\\InprocServer32".encode_utf16());
+            inproc.push(0);
+            let key = create_key(&inproc)?;
+            set_string(key, None, &dll)?;
+            set_string(key, Some("ThreadingModel"), "Both")?;
+            let _ = windows::Win32::System::Registry::RegCloseKey(key);
+        }
+        // On Windows 10 apps find the camera through DirectShow. Windows 11
+        // already shows the Media Foundation virtual camera to DirectShow
+        // apps, so registering both would list it twice.
+        // (regsvr32 has COM initialised on this thread.)
+        if !crate::has_virtual_camera_api() {
+            crate::dshow::register()?;
+        }
         Ok(())
     });
     match r {
@@ -703,11 +722,17 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
 
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
-    let key = clsid_key();
-    let r = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr())) };
-    if r.is_ok() || r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
-        S_OK
-    } else {
-        r.to_hresult()
+    let _ = guard(|| {
+        crate::dshow::unregister();
+        Ok(())
+    });
+    let mut result = S_OK;
+    for clsid in [crate::CLSID_STRING, camshare::CLSID_DSHOW] {
+        let key = clsid_key_for(clsid);
+        let r = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr())) };
+        if !(r.is_ok() || r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND) {
+            result = r.to_hresult();
+        }
     }
+    result
 }

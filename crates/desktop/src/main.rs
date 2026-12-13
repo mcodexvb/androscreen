@@ -526,7 +526,7 @@ mod camera {
         false
     }
     pub fn setup(_: &std::path::Path) -> Result<String, String> {
-        Err("The virtual camera is only available on Windows 11.".into())
+        Err("The virtual camera is only available on Windows.".into())
     }
     pub fn remove() -> Result<String, String> {
         Ok("Nothing to do on this system.".into())

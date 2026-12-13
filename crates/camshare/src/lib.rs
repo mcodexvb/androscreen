@@ -19,6 +19,9 @@ pub const FRAME_SIZE: usize = (WIDTH * HEIGHT * 3 / 2) as usize;
 pub const TOTAL_SIZE: usize = HEADER_SIZE + FRAME_SIZE;
 /// CLSID of the virtual camera's media source (crates/vcam), as text.
 pub const CLSID: &str = "{D4DA8CD2-7536-423B-99C5-459D19737171}";
+/// CLSID of the DirectShow camera filter (crates/vcam, for Windows 10 and
+/// desktop apps that use DirectShow), as text.
+pub const CLSID_DSHOW: &str = "{773F820F-2866-4804-B570-DCA9FC3E30F2}";
 /// Name the camera has in apps.
 pub const FRIENDLY_NAME: &str = "AndroScreen Camera";
 /// Base name of the file mapping; see [`names`].
