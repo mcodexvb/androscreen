@@ -308,8 +308,8 @@ pub fn save_screenshot(bgra: &[u8], width: u32, height: u32) -> Result<PathBuf> 
     );
     let path = unique_path(&dir, &name);
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    for i in (0..bgra.len() / 4).map(|p| p * 4) {
+        rgba.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i], 255]);
     }
     let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
