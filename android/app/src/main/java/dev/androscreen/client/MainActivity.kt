@@ -58,9 +58,10 @@ class MainActivity : Activity(), Session.Ui {
     private lateinit var stats: TextView
     private lateinit var banner: LinearLayout
     private lateinit var bannerText: TextView
-    private lateinit var handle: TextView
-    private lateinit var toolbar: LinearLayout
-    private val modeButtons = mutableMapOf<Settings.InputMode, Button>()
+    private lateinit var menu: QuickMenu
+    /** View-only: touches and the pen don't reach the PC. */
+    private var locked = false
+    private var penWasPressed = false
 
     private lateinit var panelScroll: ScrollView
     private lateinit var lastPcBox: LinearLayout
@@ -90,14 +91,14 @@ class MainActivity : Activity(), Session.Ui {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        gestures = Gestures(MouseOut, HandlerScheduler(handler), dp)
+        gestures = Gestures(MouseOut(), HandlerScheduler(handler), dp)
         gestures.speed = settings.trackpadSpeed
         gestures.mode = Gestures.Mode.TRACKPAD
         buildUi()
         setContentView(root)
         // Re-fit the video whenever the available area changes (bars, rotation, picture-in-picture).
         root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
-            if (r - l != or_ - ol || b - t != ob - ot) root.post { layoutSurface() }
+            if (r - l != or_ - ol || b - t != ob - ot) root.post { layoutSurface(); menu.relayout() }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { v, insets ->
@@ -188,7 +189,8 @@ class MainActivity : Activity(), Session.Ui {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
 
         buildBanner()
-        buildToolbar()
+        menu = QuickMenu(this, root, getSharedPreferences("androscreen", MODE_PRIVATE))
+        menu.setSections(menuSections())
         buildPanel()
     }
 
@@ -209,43 +211,49 @@ class MainActivity : Activity(), Session.Ui {
             Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(16f) })
     }
 
-    private fun buildToolbar() {
-        handle = TextView(this).apply {
-            text = "•••"
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            background = rounded(Color.argb(140, 31, 41, 55), 12f)
-            alpha = 0.8f
-            visibility = View.GONE
-            contentDescription = "Show toolbar"
-            setOnClickListener { showToolbar() }
-        }
-        root.addView(handle, FrameLayout.LayoutParams(px(64f), px(24f),
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(4f) })
-
-        toolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(Color.argb(235, 17, 24, 39), 16f)
-            setPadding(px(8f), px(8f), px(8f), px(8f))
-            visibility = View.GONE
-        }
-        fun add(v: View, gap: Float = 6f) = toolbar.addView(v, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginEnd = px(gap) })
-
-        for (m in Settings.InputMode.entries) {
-            val b = button(m.label) { setInputMode(m); showToolbar() }
-            modeButtons[m] = b
-            add(b, if (m == Settings.InputMode.entries.last()) 16f else 4f)
-        }
-        add(button("Keyboard") { keyboard.toggle(); hideToolbar() })
-        add(button("Minimize") { minimize() })
-        add(button("Settings") { hideToolbar(); showSettings() })
-        add(button("Disconnect", DANGER) { hideToolbar(); Session.disconnect() }, 0f)
-        root.addView(toolbar, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(8f) })
+    private fun menuSections(): List<QuickMenu.Section> {
+        fun shortcut(label: String, mods: Int, key: Int) =
+            QuickMenu.Item(label) { Session.client?.sendShortcut(mods, key) }
+        val ctrl = Protocol.MOD_CTRL
+        return listOf(
+            QuickMenu.Section("Input", listOf(
+                QuickMenu.Item("Trackpad", { inputMode == Settings.InputMode.TRACKPAD }) {
+                    setInputMode(Settings.InputMode.TRACKPAD)
+                },
+                QuickMenu.Item("Touch", { inputMode == Settings.InputMode.TOUCH }) {
+                    setInputMode(Settings.InputMode.TOUCH)
+                },
+                QuickMenu.Item("Keyboard", { keyboard.isShowing }) { menu.close(); keyboard.toggle() },
+                QuickMenu.Item("Lock touch", { locked }) {
+                    locked = !locked
+                    gestures.cancel()
+                    updateStats()
+                },
+            )),
+            QuickMenu.Section("Shortcuts", listOf(
+                shortcut("Copy", ctrl, 'C'.code),
+                shortcut("Paste", ctrl, 'V'.code),
+                shortcut("Cut", ctrl, 'X'.code),
+                shortcut("Undo", ctrl, 'Z'.code),
+                shortcut("Redo", ctrl, 'Y'.code),
+                shortcut("Select all", ctrl, 'A'.code),
+                shortcut("Save", ctrl, 'S'.code),
+                shortcut("Find", ctrl, 'F'.code),
+                shortcut("Escape", 0, Protocol.KEY_ESCAPE),
+                shortcut("Start", Protocol.MOD_WIN, 0),
+                shortcut("Switch app", Protocol.MOD_ALT, Protocol.KEY_TAB),
+                shortcut("Task View", Protocol.MOD_WIN, Protocol.KEY_TAB),
+                shortcut("Desktop", Protocol.MOD_WIN, 'D'.code),
+                shortcut("Snip", Protocol.MOD_WIN or Protocol.MOD_SHIFT, 'S'.code),
+                shortcut("Task Manager", ctrl or Protocol.MOD_SHIFT, Protocol.KEY_ESCAPE),
+                shortcut("Close window", Protocol.MOD_ALT, Protocol.KEY_F1 + 3),
+            )),
+            QuickMenu.Section("Session", listOf(
+                QuickMenu.Item("Minimize") { menu.close(); minimize() },
+                QuickMenu.Item("Settings") { menu.close(); showSettings() },
+                QuickMenu.Item("Disconnect") { menu.close(); confirmDisconnect() },
+            )),
+        )
     }
 
     private fun buildPanel() {
@@ -324,8 +332,7 @@ class MainActivity : Activity(), Session.Ui {
         val live = s == Session.State.STREAMING || s == Session.State.RECONNECTING
         panelScroll.visibility = if (live) View.GONE else View.VISIBLE
         surfaceView.visibility = if (live) View.VISIBLE else View.GONE
-        handle.visibility = if (live && !inPip && toolbar.visibility != View.VISIBLE) View.VISIBLE else View.GONE
-        if (!live || inPip) toolbar.visibility = View.GONE
+        menu.visible = live && !inPip
         stats.visibility = if (live && !inPip && settings.showStats) View.VISIBLE else View.GONE
         banner.visibility = if (s == Session.State.RECONNECTING && !inPip) View.VISIBLE else View.GONE
         bannerText.text = "${Session.message}. Reconnecting" +
@@ -346,7 +353,6 @@ class MainActivity : Activity(), Session.Ui {
             if (keyboard.isShowing) keyboard.hide()
             refreshLastPc()
         }
-        updateModeButtons()
         updateStats()
         updatePip()
     }
@@ -373,7 +379,7 @@ class MainActivity : Activity(), Session.Ui {
         val parts = mutableListOf<String>()
         if (Session.videoWidth > 0) parts += "${Session.videoWidth}×${Session.videoHeight}"
         if (lastRtt >= 0) parts += "$lastRtt ms"
-        parts += inputMode.label
+        parts += if (locked) "Touch locked" else inputMode.label
         stats.text = parts.joinToString("  ·  ")
     }
 
@@ -468,34 +474,14 @@ class MainActivity : Activity(), Session.Ui {
         return answer.poll(130, TimeUnit.SECONDS) ?: false
     }
 
-    // --- toolbar ---
-
-    private val autoHide = Runnable { hideToolbar() }
-
-    private fun showToolbar() {
-        if (inPip) return
-        toolbar.visibility = View.VISIBLE
-        handle.visibility = View.GONE
-        handler.removeCallbacks(autoHide)
-        handler.postDelayed(autoHide, 5000)
-    }
-
-    private fun hideToolbar() {
-        handler.removeCallbacks(autoHide)
-        toolbar.visibility = View.GONE
-        val live = Session.state == Session.State.STREAMING || Session.state == Session.State.RECONNECTING
-        handle.visibility = if (live && !inPip) View.VISIBLE else View.GONE
-    }
+    // --- input mode ---
 
     private fun setInputMode(m: Settings.InputMode) {
         inputMode = m
         settings.inputMode = m
-        updateModeButtons()
+        gestures.cancel()
+        menu.refresh()
         updateStats()
-    }
-
-    private fun updateModeButtons() {
-        for ((m, b) in modeButtons) b.background = rounded(if (m == inputMode) ACCENT else SURFACE_2, 10f)
     }
 
     private fun showSettings() {
@@ -539,6 +525,26 @@ class MainActivity : Activity(), Session.Ui {
             progress = ((settings.trackpadSpeed - 0.5f) * 10).toInt().coerceIn(0, 25)
         }
         box.addView(speed)
+        fun <T> choices(title: String, values: List<T>, current: T, name: (T) -> String): Pair<RadioGroup, Map<Int, T>> {
+            box.addView(label(title, 13f), spaced(top = 12f))
+            val group = RadioGroup(this)
+            val map = mutableMapOf<Int, T>()
+            for (v in values) {
+                val rb = RadioButton(this).apply {
+                    id = View.generateViewId()
+                    text = name(v)
+                    isChecked = v == current
+                }
+                map[rb.id] = v
+                group.addView(rb)
+            }
+            box.addView(group)
+            return group to map
+        }
+        val (penTouch, penTouchIds) = choices("S Pen side button while the pen touches the screen",
+            Settings.PenTouchButton.entries, settings.penTouchButton) { it.label }
+        val (penHover, penHoverIds) = choices("S Pen side button clicked while the pen hovers",
+            Settings.PenHoverButton.entries, settings.penHoverButton) { it.label }
         fun check(text: String, value: Boolean) = CheckBox(this).apply {
             this.text = text
             isChecked = value
@@ -555,6 +561,8 @@ class MainActivity : Activity(), Session.Ui {
             .setPositiveButton("Save") { _, _ ->
                 ids[modes.checkedRadioButtonId]?.let { setInputMode(it) }
                 qIds[qualities.checkedRadioButtonId]?.let { settings.quality = it }
+                penTouchIds[penTouch.checkedRadioButtonId]?.let { settings.penTouchButton = it }
+                penHoverIds[penHover.checkedRadioButtonId]?.let { settings.penHoverButton = it }
                 settings.trackpadSpeed = 0.5f + speed.progress / 10f
                 gestures.speed = settings.trackpadSpeed
                 settings.autoPip = pip.isChecked
@@ -591,7 +599,7 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     private fun minimize() {
-        hideToolbar()
+        menu.close()
         if (keyboard.isShowing) keyboard.hide()
         val entered = pipSupported && try { enterPictureInPictureMode(pipParams()) } catch (e: Exception) { false }
         // Without picture-in-picture, go to the background; the connection stays up.
@@ -620,8 +628,8 @@ class MainActivity : Activity(), Session.Ui {
         val live = Session.state == Session.State.STREAMING || Session.state == Session.State.RECONNECTING
         when {
             keyboard.isShowing -> keyboard.hide()
-            live && toolbar.visibility == View.VISIBLE -> confirmDisconnect()
-            live -> showToolbar()
+            menu.isOpen -> menu.close()
+            live -> confirmDisconnect()
             else -> finish()
         }
     }
@@ -632,7 +640,7 @@ class MainActivity : Activity(), Session.Ui {
     private fun confirmDisconnect() {
         AlertDialog.Builder(this)
             .setTitle("Disconnect from the PC?")
-            .setPositiveButton("Disconnect") { _, _ -> hideToolbar(); Session.disconnect() }
+            .setPositiveButton("Disconnect") { _, _ -> Session.disconnect() }
             .setNeutralButton("Minimize") { _, _ -> minimize() }
             .setNegativeButton("Stay", null)
             .show()
@@ -673,17 +681,21 @@ class MainActivity : Activity(), Session.Ui {
     private fun onSurfaceTouch(v: View, e: MotionEvent): Boolean {
         val c = Session.client ?: return false
         if (Session.state != Session.State.STREAMING || inPip) return true
-        if (toolbar.visibility == View.VISIBLE) hideToolbar()
-        // The pen always acts as a pen; fingers follow the chosen mode.
+        if (menu.isOpen) menu.close()
+        if (locked) return true
+        // The pen always acts as a pen, and while it is down the palm is
+        // ignored. Fingers follow the chosen mode.
         val pen = (0 until e.pointerCount).any { isPen(e, it) }
         if (inputMode == Settings.InputMode.TOUCH || pen) {
+            fun send(i: Int, action: Int) {
+                if (!pen || isPen(e, i)) sendPointer(c, v, e, i, action)
+            }
+            if (pen) gestures.cancel()
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
-                    sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_DOWN)
-                MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_MOVE)
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
-                    sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_UP)
-                MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_CANCEL)
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(e.actionIndex, Protocol.TOUCH_DOWN)
+                MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) send(i, Protocol.TOUCH_MOVE)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(e.actionIndex, Protocol.TOUCH_UP)
+                MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) send(i, Protocol.TOUCH_CANCEL)
             }
             return true
         }
@@ -705,10 +717,31 @@ class MainActivity : Activity(), Session.Ui {
         return true
     }
 
+    private fun penHoverClick(c: StreamClient) {
+        when (settings.penHoverButton) {
+            Settings.PenHoverButton.RIGHT_CLICK -> {
+                c.sendMouse(Protocol.MOUSE_BUTTON_DOWN, Protocol.MOUSE_RIGHT, 0f, 0f, 0f)
+                c.sendMouse(Protocol.MOUSE_BUTTON_UP, Protocol.MOUSE_RIGHT, 0f, 0f, 0f)
+            }
+            Settings.PenHoverButton.UNDO -> c.sendShortcut(Protocol.MOD_CTRL, 'Z'.code)
+            Settings.PenHoverButton.MIDDLE_CLICK -> {
+                c.sendMouse(Protocol.MOUSE_BUTTON_DOWN, Protocol.MOUSE_MIDDLE, 0f, 0f, 0f)
+                c.sendMouse(Protocol.MOUSE_BUTTON_UP, Protocol.MOUSE_MIDDLE, 0f, 0f, 0f)
+            }
+            Settings.PenHoverButton.NOTHING -> return
+        }
+        surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+    }
+
     /** Pen hovering above the screen (S Pen and other active styluses). */
     private fun onSurfaceHover(v: View, e: MotionEvent): Boolean {
         val c = Session.client ?: return false
         if (!isPen(e, 0)) return false
+        if (locked || inPip) return true
+        // A click of the side button while the pen hovers runs the chosen action.
+        val pressed = (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        if (pressed && !penWasPressed) penHoverClick(c)
+        penWasPressed = pressed
         when (e.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
                 sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_MOVE)
@@ -729,10 +762,20 @@ class MainActivity : Activity(), Session.Ui {
             MotionEvent.TOOL_TYPE_ERASER -> Protocol.TOOL_ERASER
             else -> Protocol.TOOL_FINGER
         }
-        val buttons = if ((e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) Protocol.BUTTON_BARREL else 0
+        val pressed = (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        var buttons = 0
+        var toolOut = tool
+        if (pressed && tool == Protocol.TOOL_PEN && e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) {
+            // While touching: Windows' pen side button (right-click), the eraser, or nothing.
+            when (settings.penTouchButton) {
+                Settings.PenTouchButton.RIGHT_CLICK -> buttons = Protocol.BUTTON_BARREL
+                Settings.PenTouchButton.ERASER -> toolOut = Protocol.TOOL_ERASER
+                Settings.PenTouchButton.NOTHING -> {}
+            }
+        }
         val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
         val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
-        c.sendTouch(action, e.getPointerId(i) and 0xff, tool, buttons, x, y, e.getPressure(i).coerceIn(0f, 1f))
+        c.sendTouch(action, e.getPointerId(i) and 0xff, toolOut, buttons, x, y, e.getPressure(i).coerceIn(0f, 1f))
     }
 
     private fun enterImmersive() {
@@ -753,7 +796,13 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     /** Sends gesture output to the PC. */
-    private object MouseOut : MouseSink {
+    private inner class MouseOut : MouseSink {
+        override fun combo(action: Int, mods: Int, key: Int) {
+            Session.client?.sendCombo(action, mods, key)
+        }
+        override fun feedback() {
+            surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        }
         override fun moveTo(x: Float, y: Float) {
             Session.client?.sendMouse(Protocol.MOUSE_MOVE_ABSOLUTE, 0, x, y, 0f)
         }

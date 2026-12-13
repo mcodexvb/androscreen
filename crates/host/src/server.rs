@@ -402,6 +402,12 @@ fn read_loop(
                 }
                 continue;
             }
+            Message::KeyCombo(c) => {
+                if touches.send(input::InputEvent::Combo(c)).is_err() {
+                    return;
+                }
+                continue;
+            }
             Message::Pong(_) => continue,
             other => {
                 log::debug!("ignoring {other:?}");

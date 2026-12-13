@@ -5,7 +5,7 @@
 //! [`Injector`] then hands those frames to the OS (Windows: synthetic pointer
 //! devices, see `windows.rs`).
 
-use androscreen_protocol::{Key, MouseEvent, MouseKind, Tool, TouchAction, TouchEvent};
+use androscreen_protocol::{Key, KeyCombo, MouseEvent, MouseKind, Tool, TouchAction, TouchEvent};
 use anyhow::Result;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -348,6 +348,7 @@ pub enum InputEvent {
     Mouse(MouseEvent),
     Text(String),
     Key(Key),
+    Combo(KeyCombo),
 }
 
 /// A mouse action resolved to desktop pixels.
@@ -424,7 +425,10 @@ pub trait Injector {
     fn key(&mut self, _key: Key) -> Result<()> {
         Ok(())
     }
-    /// Releases mouse buttons still held when the session ends.
+    fn combo(&mut self, _combo: KeyCombo) -> Result<()> {
+        Ok(())
+    }
+    /// Releases mouse buttons and keys still held when the session ends.
     fn release_buttons(&mut self) -> Result<()> {
         Ok(())
     }
@@ -531,6 +535,10 @@ pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<InputEvent> {
                     Ok(InputEvent::Key(k)) => {
                         log::debug!("key {k:?}");
                         errors.check(injector.key(k));
+                    }
+                    Ok(InputEvent::Combo(c)) => {
+                        log::debug!("shortcut {c:?}");
+                        errors.check(injector.combo(c));
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(frame) = touch.refresh() {

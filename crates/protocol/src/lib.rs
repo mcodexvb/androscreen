@@ -83,6 +83,8 @@ pub mod msg_type {
     pub const TEXT: u8 = 0x22;
     /// Client -> host, 1 byte [`super::Key`]: press and release a special key.
     pub const KEY: u8 = 0x23;
+    /// Client -> host, 3 bytes [`super::KeyCombo`].
+    pub const KEY_COMBO: u8 = 0x24;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -377,6 +379,19 @@ pub enum Key {
     End = 11,
     PageUp = 12,
     PageDown = 13,
+    F1 = 14,
+    F2 = 15,
+    F3 = 16,
+    F4 = 17,
+    F5 = 18,
+    F6 = 19,
+    F7 = 20,
+    F8 = 21,
+    F9 = 22,
+    F10 = 23,
+    F11 = 24,
+    F12 = 25,
+    Space = 26,
 }
 
 impl Key {
@@ -396,7 +411,91 @@ impl Key {
             11 => End,
             12 => PageUp,
             13 => PageDown,
+            14 => F1,
+            15 => F2,
+            16 => F3,
+            17 => F4,
+            18 => F5,
+            19 => F6,
+            20 => F7,
+            21 => F8,
+            22 => F9,
+            23 => F10,
+            24 => F11,
+            25 => F12,
+            26 => Space,
             _ => return None,
+        })
+    }
+}
+
+/// Modifier bits of [`KeyCombo::mods`].
+pub mod mods {
+    pub const CTRL: u8 = 1;
+    pub const ALT: u8 = 2;
+    pub const SHIFT: u8 = 4;
+    pub const WIN: u8 = 8;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComboAction {
+    /// Press the modifiers and key, then release them all (a shortcut).
+    Tap = 0,
+    /// Press and keep holding (e.g. Alt while a three-finger swipe flips windows).
+    Down = 1,
+    /// Release what `Down` pressed.
+    Up = 2,
+}
+
+/// The key of a combination: nothing (modifiers only), a named key, or a
+/// letter/digit (uppercase ASCII).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComboKey {
+    None,
+    Named(Key),
+    Char(u8),
+}
+
+/// A keyboard shortcut from the phone's quick menu and gestures.
+/// Layout: action u8, mods u8, key u8 (0 = none, 1..=0x1f = [`Key`],
+/// '0'..='9' and 'A'..='Z' = that key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub action: ComboAction,
+    pub mods: u8,
+    pub key: ComboKey,
+}
+
+impl KeyCombo {
+    pub fn encode(&self) -> Vec<u8> {
+        let key = match self.key {
+            ComboKey::None => 0,
+            ComboKey::Named(k) => k as u8,
+            ComboKey::Char(c) => c,
+        };
+        vec![self.action as u8, self.mods, key]
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != 3 {
+            return Err(invalid("key combo has wrong size"));
+        }
+        let action = match p[0] {
+            0 => ComboAction::Tap,
+            1 => ComboAction::Down,
+            2 => ComboAction::Up,
+            _ => return Err(invalid("unknown key combo action")),
+        };
+        let key = match p[2] {
+            0 => ComboKey::None,
+            c @ (b'0'..=b'9' | b'A'..=b'Z') => ComboKey::Char(c),
+            k => ComboKey::Named(Key::from_u8(k).ok_or_else(|| invalid("unknown key"))?),
+        };
+        Ok(Self {
+            action,
+            mods: p[1] & 0x0f,
+            key,
         })
     }
 }
@@ -420,6 +519,7 @@ pub enum Message {
     Mouse(MouseEvent),
     Text(String),
     Key(Key),
+    KeyCombo(KeyCombo),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -451,6 +551,7 @@ impl Message {
             Message::Mouse(m) => (MOUSE, m.encode()),
             Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
             Message::Key(k) => (KEY, vec![*k as u8]),
+            Message::KeyCombo(c) => (KEY_COMBO, c.encode()),
             Message::Error(e) => (ERROR, e.as_bytes().to_vec()),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
@@ -487,6 +588,10 @@ impl Message {
             KEY => match payload.first().copied().and_then(Key::from_u8) {
                 Some(k) => Message::Key(k),
                 None => Message::Unknown(KEY),
+            },
+            KEY_COMBO => match KeyCombo::decode(payload) {
+                Ok(c) => Message::KeyCombo(c),
+                Err(_) => Message::Unknown(KEY_COMBO),
             },
             ERROR => Message::Error(String::from_utf8_lossy(payload).into_owned()),
             other => Message::Unknown(other),
@@ -585,6 +690,16 @@ mod tests {
         }));
         roundtrip(Message::Text("héllo 👋".into()));
         roundtrip(Message::VideoPause(true));
+        roundtrip(Message::KeyCombo(KeyCombo {
+            action: ComboAction::Tap,
+            mods: mods::CTRL | mods::SHIFT,
+            key: ComboKey::Named(Key::Escape),
+        }));
+        roundtrip(Message::KeyCombo(KeyCombo {
+            action: ComboAction::Down,
+            mods: mods::WIN,
+            key: ComboKey::Char(b'D'),
+        }));
         roundtrip(Message::Key(Key::Enter));
         roundtrip(Message::Error("the PC declined pairing".into()));
         roundtrip(Message::PairNonce([2; 32]));

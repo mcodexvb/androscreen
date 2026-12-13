@@ -26,6 +26,31 @@ class Settings(context: Context) {
             .getOrDefault(Quality.BALANCED)
         set(v) = prefs.edit().putString("quality", v.name).apply()
 
+    /** What the S Pen's side button does while the pen touches the screen. */
+    enum class PenTouchButton(val label: String) {
+        RIGHT_CLICK("Right-click (Windows pen button)"),
+        ERASER("Eraser"),
+        NOTHING("Nothing"),
+    }
+
+    /** What a click of the side button does while the pen hovers. */
+    enum class PenHoverButton(val label: String) {
+        RIGHT_CLICK("Right-click"),
+        UNDO("Undo (Ctrl+Z)"),
+        MIDDLE_CLICK("Middle-click"),
+        NOTHING("Nothing"),
+    }
+
+    var penTouchButton: PenTouchButton
+        get() = runCatching { PenTouchButton.valueOf(prefs.getString("pen_touch", "RIGHT_CLICK")!!) }
+            .getOrDefault(PenTouchButton.RIGHT_CLICK)
+        set(v) = prefs.edit().putString("pen_touch", v.name).apply()
+
+    var penHoverButton: PenHoverButton
+        get() = runCatching { PenHoverButton.valueOf(prefs.getString("pen_hover", "RIGHT_CLICK")!!) }
+            .getOrDefault(PenHoverButton.RIGHT_CLICK)
+        set(v) = prefs.edit().putString("pen_hover", v.name).apply()
+
     /** 0.5 (slow) to 3.0 (fast). */
     var trackpadSpeed: Float
         get() = prefs.getFloat("trackpad_speed", 1.5f)

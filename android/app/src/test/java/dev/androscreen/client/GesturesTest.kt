@@ -11,6 +11,7 @@ class GesturesTest {
         override fun moveBy(dx: Float, dy: Float) { events += "by" }
         override fun button(button: Int, down: Boolean) { events += "${if (down) "down" else "up"} $button" }
         override fun wheel(vertical: Float, horizontal: Float) { events += "wheel" }
+        override fun combo(action: Int, mods: Int, key: Int) { events += "combo $action $mods $key" }
         fun buttons() = events.filter { it.startsWith("down") || it.startsWith("up") }
     }
 
@@ -109,5 +110,44 @@ class GesturesTest {
         g.up(0, 600)
         assertEquals(listOf("down 1", "up 1", "down 1", "up 1"), log.buttons())
         assertTrue(log.events.contains("by"))
+    }
+
+    @Test
+    fun trackpadHoldThenMoveDrags() {
+        val (g, log, s) = setup(Gestures.Mode.TRACKPAD)
+        g.down(0, 100f, 100f, 0)
+        s.fire()
+        g.move(mapOf(0 to pt(200f, 100f)))
+        g.up(0, 900)
+        assertEquals(listOf("down 1", "up 1"), log.buttons())
+        assertTrue(log.events.contains("by"))
+    }
+
+    @Test
+    fun threeFingerSwipeFlipsWindowsWithAltHeld() {
+        val (g, log, _) = setup(Gestures.Mode.TRACKPAD)
+        g.down(0, 100f, 100f, 0)
+        g.down(1, 120f, 100f, 5)
+        g.down(2, 140f, 100f, 10)
+        for (dx in listOf(50f, 100f, 200f)) {
+            g.move(mapOf(0 to pt(100f + dx, 100f), 1 to pt(120f + dx, 100f), 2 to pt(140f + dx, 100f)))
+        }
+        g.up(0, 500); g.up(1, 510); g.up(2, 520)
+        val combos = log.events.filter { it.startsWith("combo") }
+        assertEquals("combo 1 2 0", combos.first())
+        assertEquals("combo 2 2 0", combos.last())
+        assertTrue(combos.count { it == "combo 0 0 3" } >= 2)
+        assertTrue(log.buttons().isEmpty())
+    }
+
+    @Test
+    fun threeFingerSwipeDownShowsDesktop() {
+        val (g, log, _) = setup(Gestures.Mode.TRACKPAD)
+        g.down(0, 100f, 100f, 0)
+        g.down(1, 120f, 100f, 5)
+        g.down(2, 140f, 100f, 10)
+        g.move(mapOf(0 to pt(100f, 200f), 1 to pt(120f, 200f), 2 to pt(140f, 200f)))
+        g.up(0, 500); g.up(1, 510); g.up(2, 520)
+        assertEquals(listOf("combo 0 8 68"), log.events.filter { it.startsWith("combo") })
     }
 }

@@ -22,6 +22,7 @@ object Protocol {
     const val MOUSE: Int = 0x21
     const val TEXT: Int = 0x22
     const val KEY: Int = 0x23
+    const val KEY_COMBO: Int = 0x24
     const val PING: Int = 0x30
     const val PONG: Int = 0x31
     const val REQUEST_KEYFRAME: Int = 0x40
@@ -73,6 +74,22 @@ object Protocol {
     const val KEY_END = 11
     const val KEY_PAGE_UP = 12
     const val KEY_PAGE_DOWN = 13
+    /** F1..F12 are 14..25. */
+    const val KEY_F1 = 14
+    const val KEY_SPACE = 26
+
+    const val MOD_CTRL = 1
+    const val MOD_ALT = 2
+    const val MOD_SHIFT = 4
+    const val MOD_WIN = 8
+
+    const val COMBO_TAP = 0
+    const val COMBO_DOWN = 1
+    const val COMBO_UP = 2
+
+    /** [key] is 0 (modifiers only), a KEY_* value, or an uppercase letter/digit as a char code. */
+    fun combo(action: Int, mods: Int, key: Int): ByteArray =
+        byteArrayOf(action.toByte(), mods.toByte(), key.toByte())
 
     class Frame(val type: Int, val payload: ByteArray)
 

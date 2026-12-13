@@ -119,9 +119,19 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
 
 ## The tablet app
 
-- **Toolbar**: tap the small handle at the top (or press Back) for Trackpad / Touch,
-  Keyboard, Minimize, Settings and Disconnect.
-- **Trackpad** (default): the screen works like a laptop touchpad, the pointer doesn't jump to your finger. Slide to move, tap to click, tap then drag to drag, two fingers to scroll, two-finger tap to right-click. **Touch** acts like a touchscreen. The pen is always a pen.
+- **Quick menu**: a floating bubble you can drag anywhere. Tap it for Trackpad /
+  Touch, Keyboard, Lock touch (view only), shortcuts (copy, paste, undo, Start,
+  switch app, Task View, desktop, snip, Task Manager, close window), Minimize,
+  Settings and Disconnect.
+- **Trackpad** (default): the pointer doesn't jump to your finger. Slide to
+  move, tap to click, press and hold then move to drag (or tap then drag), two
+  fingers to scroll, two-finger tap to right-click. Three fingers left/right
+  switch windows, up opens Task View, down shows the desktop; four fingers
+  left/right switch virtual desktops. **Touch** acts like a touchscreen.
+- **S Pen**: always a pen, with pressure and hover; your palm is ignored while
+  the pen is down. Settings choose what the side button does while touching
+  (right-click, eraser) and when clicked while hovering (right-click, undo,
+  middle-click).
 - **Keyboard** types on the PC, including Backspace, Enter, Tab and arrows. A
   keyboard attached to the tablet works too.
 - **Minimize** shrinks the PC's screen to a floating window (picture-in-picture),

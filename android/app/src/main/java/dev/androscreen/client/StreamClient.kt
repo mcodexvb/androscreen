@@ -83,6 +83,13 @@ class StreamClient(
         if (text.isNotEmpty()) send(Protocol.TEXT, text.toByteArray(Charsets.UTF_8))
     }
 
+    fun sendCombo(action: Int, mods: Int, key: Int) {
+        send(Protocol.KEY_COMBO, Protocol.combo(action, mods, key))
+    }
+
+    /** A shortcut such as Ctrl+C: `sendShortcut(MOD_CTRL, 'C'.code)`. */
+    fun sendShortcut(mods: Int, key: Int) = sendCombo(Protocol.COMBO_TAP, mods, key)
+
     fun sendKey(key: Int) {
         send(Protocol.KEY, byteArrayOf(key.toByte()))
     }

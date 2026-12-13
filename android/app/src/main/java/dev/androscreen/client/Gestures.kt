@@ -11,6 +11,10 @@ interface MouseSink {
     fun button(button: Int, down: Boolean)
     /** Notches; [vertical] positive scrolls up, [horizontal] positive scrolls right. */
     fun wheel(vertical: Float, horizontal: Float)
+    /** A keyboard shortcut (Protocol.COMBO_*, MOD_*, key). */
+    fun combo(action: Int, mods: Int, key: Int) {}
+    /** A gesture took effect (e.g. a drag started); a short vibration. */
+    fun feedback() {}
 }
 
 /** Runs delayed work (long-press). Android: a Handler. Tests: a fake. */
@@ -30,8 +34,14 @@ interface Scheduler {
  *
  * Trackpad mode (the screen is a laptop touchpad):
  *  - slide one finger: move the pointer
- *  - tap: left click; tap then touch and drag: drag
+ *  - tap: left click
+ *  - drag: press and hold still for a moment, then move; or tap, then touch and move
  *  - two fingers: scroll; two-finger tap: right click
+ *
+ * Both modes:
+ *  - three fingers left/right: switch windows (Alt+Tab, live while sliding)
+ *  - three fingers up: Task View; three fingers down: show the desktop
+ *  - four fingers left/right: switch virtual desktops; up/down as three
  *
  * All positions are view pixels; [width]/[height] is the view size and
  * [density] its pixels per dp.
@@ -53,7 +63,7 @@ class Gestures(
     /** Trackpad pointer speed: PC pixels per dp of finger travel, before acceleration. */
     var speed = 1.5f
 
-    private enum class State { IDLE, PENDING, DRAGGING, HOVER, TWO, DONE }
+    private enum class State { IDLE, PENDING, DRAGGING, HOVER, TWO, MULTI, DONE }
 
     private var state = State.IDLE
     private val fingers = LinkedHashMap<Int, FloatArray>()
@@ -71,14 +81,28 @@ class Gestures(
     private var twoTravel = 0f
     private var lastCx = 0f
     private var lastCy = 0f
+    private var multiCount = 0
+    private var multiStartX = 0f
+    private var multiStartY = 0f
+    private var multiEndX = 0f
+    private var multiEndY = 0f
+    private var switching = false
+    private var switchAnchor = 0f
+    private var switchPos = 0
 
     private val slop get() = SLOP_DP * density
     private val scrollStep get() = SCROLL_STEP_DP * density
 
     private val longPress = Runnable {
-        if (state == State.PENDING && mode == Mode.MOUSE) {
+        if (state != State.PENDING) return@Runnable
+        if (mode == Mode.MOUSE) {
             click(Protocol.MOUSE_RIGHT)
             state = State.HOVER
+        } else if (!moved) {
+            // Trackpad: held still, so this is a drag.
+            sink.button(Protocol.MOUSE_LEFT, true)
+            sink.feedback()
+            state = State.DRAGGING
         }
     }
 
@@ -91,12 +115,9 @@ class Gestures(
         fingers[id] = floatArrayOf(x, y)
         when (fingers.size) {
             1 -> firstDown(x, y, time)
-            2 -> secondDown(time)
-            else -> {
-                // Three or more fingers: stop whatever was happening.
-                endHeld()
-                state = State.DONE
-            }
+            2 -> if (state != State.DONE && state != State.MULTI) secondDown(time)
+            3, 4 -> multiDown()
+            else -> {}
         }
     }
 
@@ -129,6 +150,7 @@ class Gestures(
                 else if (old != null) relative(old, p)
             }
             State.TWO -> scroll()
+            State.MULTI -> multiMove()
             else -> {}
         }
     }
@@ -138,7 +160,7 @@ class Gestures(
         when (state) {
             State.PENDING -> {
                 scheduler.cancel(longPress)
-                if (!moved && (mode == Mode.MOUSE || time - downTime < TAP_MS)) {
+                if (!moved) {
                     click(Protocol.MOUSE_LEFT)
                     lastTapUp = time
                     lastTapX = startX
@@ -155,6 +177,10 @@ class Gestures(
                 if (!twoMoved && time - twoStartTime < TAP_MS) click(Protocol.MOUSE_RIGHT)
                 state = if (fingers.isEmpty()) State.IDLE else State.DONE
             }
+            State.MULTI -> {
+                multiEnd()
+                state = if (fingers.isEmpty()) State.IDLE else State.DONE
+            }
             State.DONE, State.IDLE -> if (fingers.isEmpty()) state = State.IDLE
         }
     }
@@ -163,6 +189,10 @@ class Gestures(
     fun cancel() {
         scheduler.cancel(longPress)
         endHeld()
+        if (switching) {
+            sink.combo(Protocol.COMBO_UP, Protocol.MOD_ALT, 0)
+            switching = false
+        }
         fingers.clear()
         state = State.IDLE
     }
@@ -176,7 +206,7 @@ class Gestures(
             sink.moveTo(nx(x), ny(y))
             state = State.PENDING
             scheduler.post(LONG_PRESS_MS, longPress)
-        } else if (time - lastTapUp < DOUBLE_TAP_MS && hypot(x - lastTapX, y - lastTapY) < slop * 4) {
+        } else if (time - lastTapUp < DOUBLE_TAP_MS && hypot(x - lastTapX, y - lastTapY) < slop * 6) {
             // Tap, then touch again: hold the button for a drag (a second tap
             // without moving makes a double-click).
             sink.button(Protocol.MOUSE_LEFT, true)
@@ -184,7 +214,78 @@ class Gestures(
             lastTapUp = -10_000L
         } else {
             state = State.PENDING
+            scheduler.post(HOLD_TO_DRAG_MS, longPress)
         }
+    }
+
+    private fun multiDown() {
+        scheduler.cancel(longPress)
+        if (switching) return
+        endHeld()
+        state = State.MULTI
+        multiCount = fingers.size
+        val (cx, cy) = centroidAll()
+        multiStartX = cx
+        multiStartY = cy
+        multiEndX = cx
+        multiEndY = cy
+    }
+
+    private fun multiMove() {
+        val (cx, cy) = centroidAll()
+        multiEndX = cx
+        multiEndY = cy
+        val dx = cx - multiStartX
+        val dy = cy - multiStartY
+        if (multiCount != 3) return
+        val step = SWITCH_STEP_DP * density
+        if (!switching) {
+            if (abs(dx) > SWIPE_START_DP * density && abs(dx) > abs(dy) * 1.5f) {
+                // Hold Alt and flip through windows while the fingers slide.
+                switching = true
+                sink.combo(Protocol.COMBO_DOWN, Protocol.MOD_ALT, 0)
+                sink.combo(Protocol.COMBO_TAP, if (dx < 0) Protocol.MOD_SHIFT else 0, Protocol.KEY_TAB)
+                switchAnchor = cx
+                switchPos = 0
+            }
+            return
+        }
+        val p = ((cx - switchAnchor) / step).toInt()
+        while (switchPos < p) { sink.combo(Protocol.COMBO_TAP, 0, Protocol.KEY_TAB); switchPos++ }
+        while (switchPos > p) { sink.combo(Protocol.COMBO_TAP, Protocol.MOD_SHIFT, Protocol.KEY_TAB); switchPos-- }
+    }
+
+    private fun multiEnd() {
+        if (switching) {
+            // Letting go of Alt picks the highlighted window.
+            sink.combo(Protocol.COMBO_UP, Protocol.MOD_ALT, 0)
+            switching = false
+            return
+        }
+        val dx = multiEndX - multiStartX
+        val dy = multiEndY - multiStartY
+        val min = SWIPE_DP * density
+        when {
+            abs(dy) > min && abs(dy) > abs(dx) -> {
+                if (dy < 0) sink.combo(Protocol.COMBO_TAP, Protocol.MOD_WIN, Protocol.KEY_TAB) // Task View
+                else sink.combo(Protocol.COMBO_TAP, Protocol.MOD_WIN, 'D'.code) // show desktop
+                sink.feedback()
+            }
+            multiCount >= 4 && abs(dx) > min -> {
+                // Swipe left brings in the desktop on the right, like turning a page.
+                sink.combo(Protocol.COMBO_TAP, Protocol.MOD_CTRL or Protocol.MOD_WIN,
+                    if (dx < 0) Protocol.KEY_RIGHT else Protocol.KEY_LEFT)
+                sink.feedback()
+            }
+        }
+    }
+
+    private fun centroidAll(): Pair<Float, Float> {
+        var x = 0f
+        var y = 0f
+        for (p in fingers.values) { x += p[0]; y += p[1] }
+        val n = fingers.size.coerceAtLeast(1)
+        return x / n to y / n
     }
 
     private fun secondDown(time: Long) {
@@ -252,6 +353,10 @@ class Gestures(
         const val SCROLL_STEP_DP = 40f
         const val LONG_PRESS_MS = 500L
         const val TAP_MS = 250L
-        const val DOUBLE_TAP_MS = 300L
+        const val DOUBLE_TAP_MS = 350L
+        const val HOLD_TO_DRAG_MS = 450L
+        const val SWIPE_DP = 60f
+        const val SWIPE_START_DP = 40f
+        const val SWITCH_STEP_DP = 70f
     }
 }

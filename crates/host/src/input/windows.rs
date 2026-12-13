@@ -4,7 +4,7 @@
 //! multi-finger gestures, pen pressure, hover and the barrel button.
 
 use super::{Flags, Injector, MouseAction, PenSample, TouchContact, MAX_CONTACTS};
-use androscreen_protocol::{Key, MouseButton};
+use androscreen_protocol::{mods, ComboAction, ComboKey, Key, KeyCombo, MouseButton};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Controls::{
@@ -16,8 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
+    VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
@@ -38,6 +39,8 @@ pub struct WindowsInjector {
     pen: HSYNTHETICPOINTERDEVICE,
     /// Mouse buttons pressed by the phone and not yet released.
     held: Vec<MouseButton>,
+    /// Keys pressed by a held shortcut (`ComboAction::Down`), in press order.
+    held_keys: Vec<(VIRTUAL_KEY, bool)>,
 }
 
 // The handles are plain kernel handles, usable from the input thread.
@@ -64,6 +67,7 @@ impl WindowsInjector {
                 touch,
                 pen,
                 held: Vec::new(),
+                held_keys: Vec::new(),
             })
         }
     }
@@ -204,7 +208,47 @@ impl Injector for WindowsInjector {
         ])
     }
 
+    fn combo(&mut self, c: KeyCombo) -> Result<()> {
+        let keys = combo_keys(&c);
+        let mut inputs = Vec::new();
+        match c.action {
+            ComboAction::Tap => {
+                inputs.extend(keys.iter().map(|&(k, e)| key_event(k, e, false)));
+                inputs.extend(keys.iter().rev().map(|&(k, e)| key_event(k, e, true)));
+            }
+            ComboAction::Down => {
+                for k in keys {
+                    if !self.held_keys.contains(&k) {
+                        inputs.push(key_event(k.0, k.1, false));
+                        self.held_keys.push(k);
+                    }
+                }
+            }
+            ComboAction::Up => {
+                for k in keys.iter().rev() {
+                    if let Some(i) = self.held_keys.iter().position(|h| h == k) {
+                        self.held_keys.remove(i);
+                        inputs.push(key_event(k.0, k.1, true));
+                    }
+                }
+            }
+        }
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        send(&inputs)
+    }
+
     fn release_buttons(&mut self) -> Result<()> {
+        let keys = std::mem::take(&mut self.held_keys);
+        if !keys.is_empty() {
+            let ups: Vec<INPUT> = keys
+                .iter()
+                .rev()
+                .map(|&(k, e)| key_event(k, e, true))
+                .collect();
+            send(&ups)?;
+        }
         let held = std::mem::take(&mut self.held);
         let inputs: Vec<INPUT> = held
             .into_iter()
@@ -285,7 +329,56 @@ fn vk(key: Key) -> (VIRTUAL_KEY, bool) {
         Key::End => (VK_END, true),
         Key::PageUp => (VK_PRIOR, true),
         Key::PageDown => (VK_NEXT, true),
+        Key::F1 => (VK_F1, false),
+        Key::F2 => (VK_F2, false),
+        Key::F3 => (VK_F3, false),
+        Key::F4 => (VK_F4, false),
+        Key::F5 => (VK_F5, false),
+        Key::F6 => (VK_F6, false),
+        Key::F7 => (VK_F7, false),
+        Key::F8 => (VK_F8, false),
+        Key::F9 => (VK_F9, false),
+        Key::F10 => (VK_F10, false),
+        Key::F11 => (VK_F11, false),
+        Key::F12 => (VK_F12, false),
+        Key::Space => (VK_SPACE, false),
     }
+}
+
+/// The keys of a shortcut in press order: modifiers first, then the key.
+fn combo_keys(c: &KeyCombo) -> Vec<(VIRTUAL_KEY, bool)> {
+    let mut keys = Vec::new();
+    if c.mods & mods::CTRL != 0 {
+        keys.push((VK_CONTROL, false));
+    }
+    if c.mods & mods::ALT != 0 {
+        keys.push((VK_MENU, false));
+    }
+    if c.mods & mods::SHIFT != 0 {
+        keys.push((VK_SHIFT, false));
+    }
+    if c.mods & mods::WIN != 0 {
+        keys.push((VK_LWIN, true));
+    }
+    match c.key {
+        ComboKey::None => {}
+        ComboKey::Named(k) => keys.push(vk(k)),
+        // Virtual-key codes for letters and digits are their ASCII codes.
+        ComboKey::Char(ch) => keys.push((VIRTUAL_KEY(ch as u16), false)),
+    }
+    keys
+}
+
+fn key_event(code: VIRTUAL_KEY, extended: bool, up: bool) -> INPUT {
+    let mut flags = if extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    key_input(code, 0, flags)
 }
 
 impl WindowsInjector {
