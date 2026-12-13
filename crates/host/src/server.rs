@@ -50,6 +50,9 @@ pub fn run(args: &Args, host: Host) -> Result<()> {
         args.port,
         &host.identity.fingerprint_hex()[..16]
     );
+    if args.extend && !args.keep_display {
+        crate::extend::tidy();
+    }
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
