@@ -260,6 +260,23 @@ fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
         .map(|c| std::str::from_utf8(c).unwrap_or(""))
         .collect::<Vec<_>>()
         .join(" ");
+    // Before building the snapshot: its fields hold the settings lock until
+    // the end of the statement, so locking it again in there would deadlock.
+    let qr_svg = {
+        let addrs = qr::local_addresses();
+        if addrs.is_empty() {
+            String::new()
+        } else {
+            let port = state.settings.lock().unwrap().port;
+            let link = qr::link(
+                &addrs,
+                port,
+                &state.identity.name,
+                &state.identity.fingerprint_hex(),
+            );
+            qr::svg(&link).unwrap_or_default()
+        }
+    };
     Snapshot {
         version: env!("CARGO_PKG_VERSION"),
         pc_name: state.identity.name.clone(),
@@ -280,21 +297,7 @@ fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         pairing: state.approver.pending(),
         log: logger::recent(),
-        qr_svg: {
-            let addrs = qr::local_addresses();
-            if addrs.is_empty() {
-                String::new()
-            } else {
-                let port = state.settings.lock().unwrap().port;
-                let link = qr::link(
-                    &addrs,
-                    port,
-                    &state.identity.name,
-                    &state.identity.fingerprint_hex(),
-                );
-                qr::svg(&link).unwrap_or_default()
-            }
-        },
+        qr_svg,
     }
 }
 

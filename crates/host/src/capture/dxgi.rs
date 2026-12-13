@@ -126,6 +126,11 @@ pub struct DesktopDuplication {
     pointer_shape: Option<Shape>,
     /// Top-left of the pointer image on this monitor, if it is on this monitor.
     pointer_at: Option<(i32, i32)>,
+    /// Back-to-back losses (e.g. while Windows shows the lock screen, where
+    /// duplication reopens fine but is lost again at once), and when the
+    /// last one happened.
+    lost_streak: u32,
+    last_lost: Option<std::time::Instant>,
 }
 
 impl DesktopDuplication {
@@ -185,6 +190,8 @@ impl DesktopDuplication {
             has_frame: false,
             pointer_shape: None,
             pointer_at: None,
+            lost_streak: 0,
+            last_lost: None,
         })
     }
 
@@ -193,7 +200,25 @@ impl DesktopDuplication {
     /// fine: frames are scaled to the stream size, and the touch area follows
     /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
-        log::warn!("desktop duplication lost (mode change, lock screen or UAC); reopening");
+        let quick = self
+            .last_lost
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let streak = if quick { self.lost_streak + 1 } else { 0 };
+        if streak == 0 || streak.is_power_of_two() {
+            log::warn!(
+                "desktop duplication lost (mode change, lock screen or UAC); reopening{}",
+                if streak > 0 {
+                    format!(" ({streak} times in a row)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        // Lost again right away: wait a little longer each time (up to a
+        // second) instead of spinning while the screen is locked.
+        if streak > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(streak.min(10)) * 100));
+        }
         // Right after a mode change the output can refuse duplication for a moment.
         let mut last_err = None;
         for _ in 0..40 {
@@ -213,6 +238,8 @@ impl DesktopDuplication {
                     *self = fresh;
                     self.pointer_shape = shape;
                     self.pointer_at = at;
+                    self.lost_streak = streak;
+                    self.last_lost = Some(std::time::Instant::now());
                     return Ok(());
                 }
                 Err(e) => {
