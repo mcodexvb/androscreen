@@ -65,6 +65,8 @@ pub(crate) struct Control {
     pub outbox: Mutex<Vec<std::path::PathBuf>>,
     /// A phone is streaming, so files can be sent.
     pub streaming: AtomicBool,
+    /// Held while a new phone pairs; there is only one pairing at a time.
+    pub pairing: Mutex<()>,
 }
 
 impl Control {
@@ -101,6 +103,7 @@ impl Service {
             observer,
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
+            pairing: Mutex::new(()),
         });
         let discovery = if !args.no_discovery && !args.bind.is_loopback() {
             discovery::spawn(
@@ -248,6 +251,116 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5), "stop took too long");
         let rest: Vec<Event> = rx.try_iter().collect();
         assert_eq!(rest.last(), Some(&Event::Stopped));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Accepts any certificate: the test only checks that the host answers.
+    #[derive(Debug)]
+    struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[test]
+    fn a_stalled_stranger_does_not_block_others() {
+        use androscreen_protocol::{read_message, write_message, Hello, Message, PROTOCOL_VERSION};
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "androscreen-par-{}",
+            androscreen_protocol::pairing::to_hex(&raw)
+        ));
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let host = Host {
+            tls: crate::tls::server_config(&identity).unwrap(),
+            identity,
+            paired: Arc::new(PairedDevices::load(&dir).unwrap()),
+            approver: Arc::new(Never),
+        };
+        let args = Args::parse_from([
+            "androscreen",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--source",
+            "test-pattern",
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let svc = Service::start(args, host, Arc::new(Collect(Mutex::new(tx)))).unwrap();
+        let port = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Listening { port, .. } => port,
+            other => panic!("unexpected {other:?}"),
+        };
+        // Connects and says nothing; before, everyone else waited for its
+        // 10-second handshake timeout.
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+            .with_no_client_auth();
+        let started = std::time::Instant::now();
+        let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(config), "androscreen".try_into().unwrap())
+                .unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            device_name: "Tab".into(),
+            screen_width: 100,
+            screen_height: 100,
+            density_dpi: 160,
+            token: None,
+            pair: true,
+            max_bitrate_kbps: None,
+            max_fps: None,
+            device_key: None,
+        };
+        write_message(&mut tls, &Message::Hello(hello)).unwrap();
+        std::io::Write::flush(&mut tls).unwrap();
+        match read_message(&mut tls).unwrap() {
+            Some(Message::PairCommit(_)) => {}
+            other => panic!("expected pairing to start, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(tls);
+        svc.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

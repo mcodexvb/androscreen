@@ -11,15 +11,16 @@ use crate::service::{Control, Event, LogObserver, Service};
 use crate::{share, tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
-    pairing, read_message, write_message, Hello, Message, PairResult, StreamConfig, VideoPacket,
-    PROTOCOL_VERSION,
+    pairing, read_message, read_message_max, write_message, Hello, Message, PairResult,
+    StreamConfig, VideoPacket, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Re-send the last picture at least this often, so the phone can tell a
@@ -48,50 +49,113 @@ pub fn run(args: &Args, host: Host) -> Result<()> {
     Ok(())
 }
 
+/// Connections handled at once: the streaming session, a tablet waiting for
+/// it to end, and phones logging in or pairing. More are closed right away.
+const MAX_CONNECTIONS: usize = 16;
+/// Connections at once from one address. A stranger opening many
+/// connections can't crowd out the paired tablet.
+const MAX_PER_ADDRESS: usize = 3;
+/// Largest message accepted before the phone has proved who it is.
+const PRE_AUTH_MAX: usize = 64 * 1024;
+
+/// Accepts phones. Each connection gets its own thread for the TLS
+/// handshake, login and pairing, so someone who connects and stalls (or
+/// keeps a pairing prompt open) can't keep a paired tablet out. Streaming
+/// itself is one session at a time; a second logged-in phone waits its turn.
 pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: &Control) {
-    for conn in listener.incoming() {
-        if ctl.stopping() {
-            break;
-        }
-        let stream = match conn {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("accept failed: {e}");
+    let per_address: Mutex<HashMap<IpAddr, usize>> = Mutex::new(HashMap::new());
+    let session = Mutex::new(());
+    std::thread::scope(|scope| {
+        for conn in listener.incoming() {
+            if ctl.stopping() {
+                break;
+            }
+            let stream = match conn {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("accept failed: {e}");
+                    continue;
+                }
+            };
+            let Ok(peer) = stream.peer_addr() else {
                 continue;
+            };
+            {
+                let mut counts = per_address.lock().unwrap();
+                let total: usize = counts.values().sum();
+                let mine = counts.entry(peer.ip()).or_insert(0);
+                if total >= MAX_CONNECTIONS || *mine >= MAX_PER_ADDRESS {
+                    log::warn!("too many connections; closing the one from {peer}");
+                    continue;
+                }
+                *mine += 1;
             }
-        };
-        let peer = stream
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_default();
-        log::info!("connection from {peer}");
-        if let Ok(s) = stream.try_clone() {
-            *ctl.active.lock().unwrap() = Some(s);
+            log::info!("connection from {peer}");
+            let (per_address, session) = (&per_address, &session);
+            let spawned = std::thread::Builder::new()
+                .name("connection".into())
+                .spawn_scoped(scope, move || {
+                    handle(stream, peer, args, host, ctl, session);
+                    let mut counts = per_address.lock().unwrap();
+                    if let Some(n) = counts.get_mut(&peer.ip()) {
+                        *n -= 1;
+                        if *n == 0 {
+                            counts.remove(&peer.ip());
+                        }
+                    }
+                });
+            if let Err(e) = spawned {
+                log::warn!("could not start a connection thread: {e}");
+                let mut counts = per_address.lock().unwrap();
+                if let Some(n) = counts.get_mut(&peer.ip()) {
+                    *n -= 1;
+                }
+            }
         }
-        let mut device = None;
-        let result = serve(stream, args, host, ctl, &mut device);
-        *ctl.active.lock().unwrap() = None;
-        let error = match result {
-            Ok(()) => {
-                log::info!("phone {peer} disconnected");
-                None
-            }
-            Err(e) if ctl.stopping() => {
-                log::debug!("session ended by stop: {e:#}");
-                None
-            }
-            Err(e) => {
-                log::error!("session with {peer} ended: {e:#}");
-                Some(format!("{e:#}"))
-            }
-        };
-        ctl.emit(Event::Disconnected { device, error });
-        if ctl.stopping() {
-            break;
-        }
-        log::info!("waiting for the next connection");
-    }
+        // Leaving the scope waits for every connection thread; they notice
+        // the stop within a quarter second (see tls::Guard).
+    });
     log::info!("host stopped");
+}
+
+fn handle(
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    args: &Args,
+    host: &Host,
+    ctl: &Control,
+    session: &Mutex<()>,
+) {
+    let mut device = None;
+    let result = serve(stream, args, host, ctl, session, &mut device);
+    let error = match result {
+        Ok(()) => {
+            log::info!("phone {peer} disconnected");
+            None
+        }
+        Err(e) if ctl.stopping() => {
+            log::debug!("session ended by stop: {e:#}");
+            None
+        }
+        Err(e) => {
+            log::error!("connection from {peer} ended: {e:#}");
+            Some(format!("{e:#}"))
+        }
+    };
+    // A failed login or pairing while another tablet is streaming must not
+    // make the app think that tablet went away.
+    if device.is_some() || !ctl.streaming.load(Ordering::SeqCst) {
+        ctl.emit(Event::Disconnected { device, error });
+    }
+}
+
+/// Clears `Control::active` when the streaming session ends.
+struct ActiveSession<'a>(&'a Control);
+
+impl Drop for ActiveSession<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() = None;
+    }
 }
 
 /// Events from the reader thread to the streaming loop.
@@ -110,6 +174,7 @@ fn serve(
     args: &Args,
     host: &Host,
     ctl: &Control,
+    session: &Mutex<()>,
     device_out: &mut Option<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
@@ -126,7 +191,7 @@ fn serve(
     let mut reader = BufReader::new(tls_reader);
     let mut writer = BufWriter::new(tls_writer);
 
-    let hello = match read_message(&mut reader)? {
+    let hello = match read_message_max(&mut reader, PRE_AUTH_MAX)? {
         Some(Message::Hello(mut h)) => {
             // Shown in the pairing dialog and stored in paired.json.
             h.device_name = crate::identity::clean_device_name(&h.device_name);
@@ -142,6 +207,14 @@ fn serve(
     guard.set_timeout(Some(PAIRING_TIMEOUT));
     let password = args.pair_password.as_deref().filter(|p| !p.is_empty());
     let device = authorize(&hello, &mut reader, &mut writer, host, ctl, password)?;
+    guard.set_timeout(None);
+    // One streaming session at a time: wait for the current one to end.
+    let _session = session.lock().unwrap_or_else(|p| p.into_inner());
+    if ctl.stopping() {
+        return Ok(());
+    }
+    *ctl.active.lock().unwrap() = sock.try_clone().ok();
+    let _active = ActiveSession(ctl);
     *device_out = Some(device.clone());
     log::info!(
         "device: {device} ({}x{} @ {} dpi)",
@@ -319,9 +392,25 @@ fn authorize<R: Read, W: Write>(
                     device.name
                 );
             }
+            if let Some(token) = hello.token.as_deref() {
+                host.paired.mark_used(token);
+            }
             return Ok(device.name);
         }
     }
+    // One pairing at a time. Paired tablets never wait for this, so a
+    // stranger keeping a pairing open can only block other new pairings.
+    let _pairing = match ctl.pairing.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            send_error(
+                writer,
+                "Another device is pairing with this PC right now. Try again in a minute.",
+            );
+            bail!("pairing refused: another pairing is in progress");
+        }
+    };
     let device_key = hello.device_key.as_deref().filter(|k| !k.is_empty());
     if device_key.is_some_and(|k| crate::identity::p256_point(k).is_none()) {
         send_error(writer, "The tablet sent an unusable device key.");
@@ -357,7 +446,7 @@ fn authorize<R: Read, W: Write>(
         },
     )?;
     writer.flush()?;
-    let phone_nonce = match read_message(reader)? {
+    let phone_nonce = match read_message_max(reader, PRE_AUTH_MAX)? {
         Some(Message::PairNonce(n)) => n,
         other => bail!("pairing: expected the phone's nonce, got {other:?}"),
     };
@@ -398,7 +487,7 @@ fn authorize<R: Read, W: Write>(
         )?;
         Ok(writer.flush()?)
     };
-    let (phone_ok, proof) = match read_message(reader) {
+    let (phone_ok, proof) = match read_message_max(reader, PRE_AUTH_MAX) {
         Ok(Some(Message::PairConfirm(ok))) => (ok, None),
         Ok(Some(Message::PairConfirmPassword(p))) => (true, Some(p)),
         other => {
@@ -466,7 +555,7 @@ fn prove_device<R: Read, W: Write>(
     getrandom::fill(&mut challenge).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     write_message(writer, &Message::AuthChallenge(challenge))?;
     writer.flush()?;
-    let signature = match read_message(reader)? {
+    let signature = match read_message_max(reader, PRE_AUTH_MAX)? {
         Some(Message::AuthProof(s)) => s,
         other => bail!("expected the tablet's device proof, got {other:?}"),
     };
@@ -948,6 +1037,7 @@ mod tests {
             observer: Arc::new(Quiet),
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
+            pairing: Mutex::new(()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1034,6 +1124,7 @@ mod tests {
             observer: Arc::new(Quiet),
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
+            pairing: Mutex::new(()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

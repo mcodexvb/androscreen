@@ -430,20 +430,76 @@ mod elevated {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// Runs a batch script as administrator (one UAC prompt). Returns the
+    /// script's exit code, or 1223 if the prompt was declined.
+    ///
+    /// The script never sits in a folder this user can write to: it travels
+    /// inside the elevated PowerShell's encoded command, which writes it into
+    /// a fresh folder under Windows\Temp that only administrators can open,
+    /// runs it and deletes it. Before, it went through %TEMP%, where another
+    /// program running as this user could swap it between writing and the
+    /// UAC prompt.
     pub fn run(name: &str, script: &str) -> Result<Option<i32>, String> {
-        let path = std::env::temp_dir().join(format!("androscreen-{name}.cmd"));
-        std::fs::write(&path, script).map_err(|e| e.to_string())?;
+        let inner = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $d = Join-Path $env:SystemRoot ('Temp\\androscreen-' + [guid]::NewGuid())\n\
+             New-Item -ItemType Directory -Path $d | Out-Null\n\
+             & icacls.exe $d /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null\n\
+             if ($LASTEXITCODE -ne 0) {{ exit 5 }}\n\
+             $f = Join-Path $d '{name}.cmd'\n\
+             [IO.File]::WriteAllBytes($f, [Convert]::FromBase64String('{script}'))\n\
+             & cmd.exe /d /c $f\n\
+             $code = $LASTEXITCODE\n\
+             Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue\n\
+             exit $code\n",
+            name = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>(),
+            script = base64(script.as_bytes()),
+        );
+        let encoded: Vec<u8> = inner.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let ps = format!(
-            "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
-            path.display()
+            "try {{ $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru \
+             -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; \
+             exit $p.ExitCode }} catch {{ exit 1223 }}",
+            base64(&encoded)
         );
         let status = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
-            .map_err(|e| e.to_string());
-        let _ = std::fs::remove_file(&path);
-        Ok(status?.code())
+            .map_err(|e| e.to_string())?;
+        Ok(status.code())
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for c in data.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn base64_matches_rfc4648() {
+        for (i, o) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
     }
 
     /// Paths go into a batch script inside double quotes.
