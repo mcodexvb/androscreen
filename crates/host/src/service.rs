@@ -88,6 +88,9 @@ impl Service {
         let listener = TcpListener::bind((args.bind, args.port))
             .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
         let port = listener.local_addr()?.port();
+        if args.extend && !args.keep_display {
+            crate::extend::tidy();
+        }
         let control = Arc::new(Control {
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
