@@ -46,28 +46,18 @@ impl VirtualMonitor {
         // SETDISPLAYCOUNT restarts the driver, which also makes it reload its
         // settings. Skip it when the monitor is already there and nothing changed,
         // so an existing setup isn't disturbed.
-        if settings_changed || find_vdd_adapter().is_none() {
+        if settings_changed || classify(&list_adapters()) == Vdd::Missing {
             send_command("SETDISPLAYCOUNT 1")?;
             // The old monitor (if any) disappears and comes back; don't pick it
             // up before the restart.
             std::thread::sleep(Duration::from_millis(2000));
         }
-        let adapter = wait_for_adapter(Duration::from_secs(15))?;
-        log::info!(
-            "virtual monitor found: {} ({})",
-            adapter.name,
-            adapter.description
-        );
-        if !adapter.attached {
-            attach(&adapter.name, width, height)?;
-        }
-        set_mode(&adapter.name, width, height)?;
+        let device_name = wait_for_extended(width, height)?;
+        log::info!("virtual monitor {device_name} extends the desktop");
+        set_mode(&device_name, width, height)?;
         // Give Windows a moment to finish the mode switch before capturing.
         std::thread::sleep(Duration::from_millis(800));
-        Ok(Self {
-            device_name: adapter.name,
-            keep,
-        })
+        Ok(Self { device_name, keep })
     }
 
     pub fn device_name(&self) -> &str {
@@ -199,7 +189,7 @@ fn list_adapters() -> Vec<Adapter> {
 /// Driver: never the primary display, never one that also drives a real
 /// monitor (as happens when Windows duplicates the screen).
 fn is_vdd_adapter(a: &Adapter) -> bool {
-    let is_vdd_monitor = |id: &String| id.to_ascii_uppercase().contains(MONITOR_ID);
+    let is_vdd_monitor = |id: &String| is_vdd_monitor(id);
     let vdd_description = a
         .description
         .to_ascii_lowercase()
@@ -209,7 +199,43 @@ fn is_vdd_adapter(a: &Adapter) -> bool {
         && (vdd_description || a.monitor_ids.iter().any(is_vdd_monitor))
 }
 
-fn find_vdd_adapter() -> Option<Adapter> {
+/// Where the virtual monitor stands.
+#[derive(Debug, Clone, PartialEq)]
+enum Vdd {
+    /// No virtual monitor yet.
+    Missing,
+    /// It extends the desktop as this display.
+    Ready(String),
+    /// It exists but isn't part of the desktop (this display source).
+    Detached(String),
+    /// Windows shows the same picture on it as on a real screen ("Duplicate").
+    Cloned,
+}
+
+fn is_vdd_monitor(id: &str) -> bool {
+    id.to_ascii_uppercase().contains(MONITOR_ID)
+}
+
+fn classify(adapters: &[Adapter]) -> Vdd {
+    if let Some(a) = adapters
+        .iter()
+        .find(|a| a.attached && is_vdd_adapter(a) && !a.monitor_ids.is_empty())
+    {
+        return Vdd::Ready(a.name.clone());
+    }
+    if adapters
+        .iter()
+        .any(|a| a.attached && a.monitor_ids.iter().any(|m| is_vdd_monitor(m)))
+    {
+        return Vdd::Cloned;
+    }
+    match adapters.iter().find(|a| !a.attached && is_vdd_adapter(a)) {
+        Some(a) => Vdd::Detached(a.name.clone()),
+        None => Vdd::Missing,
+    }
+}
+
+fn current_state() -> Vdd {
     let adapters = list_adapters();
     for a in &adapters {
         log::debug!(
@@ -221,28 +247,56 @@ fn find_vdd_adapter() -> Option<Adapter> {
             a.monitor_ids
         );
     }
-    // Prefer one that already shows a monitor.
-    adapters
-        .iter()
-        .filter(|a| is_vdd_adapter(a) && !a.monitor_ids.is_empty())
-        .min_by_key(|a| !a.attached)
-        .cloned()
+    let state = classify(&adapters);
+    log::debug!("virtual monitor state: {state:?}");
+    state
 }
 
-fn wait_for_adapter(timeout: Duration) -> Result<Adapter> {
+fn wait_for(timeout: Duration, mut done: impl FnMut(&Vdd) -> bool) -> Vdd {
     let start = Instant::now();
     loop {
-        if let Some(a) = find_vdd_adapter() {
-            return Ok(a);
+        let state = current_state();
+        if done(&state) || start.elapsed() > timeout {
+            return state;
         }
-        if start.elapsed() > timeout {
-            bail!(
-                "the virtual monitor did not appear within {}s (check that \"Virtual Display \
-                 Driver\" is enabled in Device Manager)",
-                timeout.as_secs()
-            );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Waits for the virtual monitor and makes it extend the desktop. Returns its
+/// display name.
+fn wait_for_extended(width: u32, height: u32) -> Result<String> {
+    let state = wait_for(Duration::from_secs(15), |s| *s != Vdd::Missing);
+    match state {
+        Vdd::Ready(name) => return Ok(name),
+        Vdd::Missing => bail!(
+            "the virtual monitor did not appear within 15s (check that \"Virtual Display \
+             Driver\" is enabled in Device Manager)"
+        ),
+        Vdd::Detached(name) => {
+            attach(&name, width, height);
+            if let Vdd::Ready(name) =
+                wait_for(Duration::from_secs(5), |s| matches!(s, Vdd::Ready(_)))
+            {
+                return Ok(name);
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        Vdd::Cloned => log::info!("Windows is duplicating a screen onto the virtual monitor"),
+    }
+    // A whole-topology switch to "Extend": stops duplication and gives every
+    // screen its own picture. Removing the virtual monitor later lets Windows
+    // go back to the PC's usual layout.
+    log::info!("switching Windows to \"Extend these displays\"");
+    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if r != 0 {
+        log::warn!("SetDisplayConfig(EXTEND) returned {r}");
+    }
+    match wait_for(Duration::from_secs(10), |s| matches!(s, Vdd::Ready(_))) {
+        Vdd::Ready(name) => Ok(name),
+        other => bail!(
+            "Windows did not extend the desktop onto the virtual monitor ({other:?}). Press \
+             Win+P, choose Extend, then connect again"
+        ),
     }
 }
 
@@ -269,9 +323,9 @@ fn current_mode(device: &str) -> Option<DEVMODEW> {
         .then_some(dm)
 }
 
-/// Adds the virtual monitor to the desktop, to the right of the existing
-/// screens ("Extend these displays"), touching no other display.
-fn attach(device: &str, width: u32, height: u32) -> Result<()> {
+/// Asks Windows to add a detached virtual monitor to the desktop, to the
+/// right of the existing screens, touching no other display.
+fn attach(device: &str, width: u32, height: u32) {
     let x = desktop_right_edge();
     log::info!("attaching the virtual monitor {device} to the desktop at x={x}");
     let name = wide(device);
@@ -298,38 +352,6 @@ fn attach(device: &str, width: u32, height: u32) -> Result<()> {
     } else {
         log::debug!("staging the virtual monitor failed (code {})", staged.0);
     }
-    if wait_attached(device, Duration::from_secs(5)) {
-        return Ok(());
-    }
-    // Some setups only accept a whole-topology change. EXTEND keeps every
-    // screen's own mode and just stops any duplication.
-    log::info!("asking Windows to extend the desktop onto the virtual monitor");
-    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
-    if r != 0 {
-        log::debug!("SetDisplayConfig(EXTEND) returned {r}");
-    }
-    if wait_attached(device, Duration::from_secs(5)) {
-        return Ok(());
-    }
-    bail!(
-        "Windows did not add the virtual monitor to the desktop. Open Settings > System > \
-         Display, pick the extra display and choose \"Extend desktop to this display\", then \
-         connect again"
-    )
-}
-
-fn wait_attached(device: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if list_adapters()
-            .iter()
-            .any(|a| a.name == device && a.attached && is_vdd_adapter(a))
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    false
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -432,7 +454,7 @@ fn pick_mode(modes: &[(u32, u32, u32)], width: u32, height: u32) -> Option<(u32,
 
 #[cfg(test)]
 mod tests {
-    use super::{is_vdd_adapter, pick_mode, Adapter};
+    use super::{classify, is_vdd_adapter, pick_mode, Adapter, Vdd};
 
     fn adapter(desc: &str, primary: bool, monitors: &[&str]) -> Adapter {
         Adapter {
@@ -442,6 +464,40 @@ mod tests {
             primary,
             monitor_ids: monitors.iter().map(|m| m.to_string()).collect(),
         }
+    }
+
+    fn named(name: &str, desc: &str, attached: bool, primary: bool, monitors: &[&str]) -> Adapter {
+        Adapter {
+            name: name.into(),
+            attached,
+            ..adapter(desc, primary, monitors)
+        }
+    }
+
+    #[test]
+    fn classifies_the_layouts_seen_on_the_test_laptop() {
+        let vdd = r"MONITOR\MTT1337\{4d36e96e}\0001";
+        let panel = r"MONITOR\BOE07F6\{4d36e96e}\0000";
+        let amd = "AMD Radeon(TM) Graphics";
+        let drv = "Virtual Display Driver";
+        // Duplicate: the virtual monitor hangs off the panel's source.
+        let cloned = [
+            named("D1", amd, true, true, &[vdd, panel]),
+            named("D6", drv, false, false, &[]),
+        ];
+        assert_eq!(classify(&cloned), Vdd::Cloned);
+        let detached = [
+            named("D1", amd, true, true, &[panel]),
+            named("D6", drv, false, false, &[vdd]),
+        ];
+        assert_eq!(classify(&detached), Vdd::Detached("D6".into()));
+        let extended = [
+            named("D1", amd, true, true, &[panel]),
+            named("D6", drv, true, false, &[vdd]),
+        ];
+        assert_eq!(classify(&extended), Vdd::Ready("D6".into()));
+        let missing = [named("D1", amd, true, true, &[panel])];
+        assert_eq!(classify(&missing), Vdd::Missing);
     }
 
     #[test]
