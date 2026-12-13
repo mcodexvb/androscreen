@@ -111,7 +111,8 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
     let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
-    let touches = input::spawn(source.desktop_rect(), !args.no_input);
+    let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
+    let touches = input::spawn(touch_area.clone(), !args.no_input);
     let reader_thread = {
         let closed = closed.clone();
         std::thread::spawn(move || {
@@ -127,6 +128,7 @@ fn serve(stream: TcpStream, args: &Args) -> Result<()> {
         &rx,
         &closed,
         args.fps,
+        &touch_area,
     );
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = reader_thread.join();
@@ -189,6 +191,7 @@ fn stream_loop(
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     fps: u32,
+    touch_area: &input::SharedRect,
 ) -> Result<()> {
     let (w, h) = encoder.size();
     let mut i420 = vec![0u8; (w * h * 3 / 2) as usize];
@@ -227,6 +230,15 @@ fn stream_loop(
             }
             None => false,
         };
+        // The monitor may have moved or changed resolution.
+        {
+            let rect = source.desktop_rect();
+            let mut area = touch_area.lock().unwrap();
+            if *area != rect {
+                log::info!("touch area is now {rect:?}");
+                *area = rect;
+            }
+        }
 
         if have_picture && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
             let au = encoder.encode(&i420)?;
