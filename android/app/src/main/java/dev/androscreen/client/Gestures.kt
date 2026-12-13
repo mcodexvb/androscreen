@@ -50,7 +50,7 @@ class Gestures(
             field = value
         }
 
-    /** Trackpad pointer speed multiplier. */
+    /** Trackpad pointer speed: PC pixels per dp of finger travel, before acceleration. */
     var speed = 1.5f
 
     private enum class State { IDLE, PENDING, DRAGGING, HOVER, TWO, DONE }
@@ -111,9 +111,12 @@ class Gestures(
                 if (hypot(p[0] - startX, p[1] - startY) > slop) moved = true
                 if (mode == Mode.MOUSE) {
                     if (moved) {
+                        // Press where the finger first touched, so a drag (text
+                        // selection, moving a window) starts exactly there.
                         scheduler.cancel(longPress)
-                        sink.moveTo(nx(p[0]), ny(p[1]))
+                        sink.moveTo(nx(startX), ny(startY))
                         sink.button(Protocol.MOUSE_LEFT, true)
+                        sink.moveTo(nx(p[0]), ny(p[1]))
                         state = State.DRAGGING
                     }
                 } else if (old != null) {
@@ -216,10 +219,12 @@ class Gestures(
         val dx = p[0] - old[0]
         val dy = p[1] - old[1]
         if (dx == 0f && dy == 0f) return
-        // Gentle acceleration: quick flicks travel further than slow moves.
-        val accel = 1f + (hypot(dx, dy) / (8f * density)).coerceAtMost(1.5f)
+        // Work in dp so every tablet feels the same. Slow moves are 1:1 for
+        // precise pointing; quick flicks speed up (up to 3x) to cross the screen.
+        val ddp = hypot(dx, dy) / density
+        val accel = 1f + ((ddp - 2f) / 10f).coerceIn(0f, 2f)
         val k = speed * accel / density
-        sink.moveBy(dx * k * 2f, dy * k * 2f)
+        sink.moveBy(dx * k, dy * k)
     }
 
     private fun endHeld() {

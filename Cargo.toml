@@ -6,5 +6,5 @@ members = ["crates/protocol", "crates/host", "crates/desktop"]
 default-members = ["crates/protocol", "crates/host"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"

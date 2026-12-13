@@ -18,6 +18,7 @@ object Protocol {
     const val STREAM_CONFIG: Int = 0x02
     const val VIDEO: Int = 0x10
     const val TOUCH: Int = 0x20
+    const val VIDEO_PAUSE: Int = 0x41
     const val MOUSE: Int = 0x21
     const val TEXT: Int = 0x22
     const val KEY: Int = 0x23
@@ -135,7 +136,15 @@ object Protocol {
     fun readU64(payload: ByteArray): Long = ByteBuffer.wrap(payload).getLong()
 
     /** JSON for the Hello message. Built by hand to avoid a JSON dependency. */
-    class HelloInfo(val deviceName: String, val width: Int, val height: Int, val densityDpi: Int)
+    class HelloInfo(
+        val deviceName: String,
+        val width: Int,
+        val height: Int,
+        val densityDpi: Int,
+        /** Data-use cap for video; null lets the PC decide. */
+        val maxBitrateKbps: Int? = null,
+        val maxFps: Int? = null,
+    )
 
     fun hello(info: HelloInfo, token: String?, pair: Boolean): ByteArray {
         val o = org.json.JSONObject()
@@ -146,6 +155,55 @@ object Protocol {
             .put("density_dpi", info.densityDpi)
             .put("pair", pair)
         if (token != null) o.put("token", token)
+        info.maxBitrateKbps?.let { o.put("max_bitrate_kbps", it) }
+        info.maxFps?.let { o.put("max_fps", it) }
         return o.toString().toByteArray(Charsets.UTF_8)
     }
+
+    /**
+     * Merges queued input that the PC would otherwise replay one by one:
+     * consecutive mouse moves and wheel steps, and finger moves of the same
+     * finger. Only happens when messages pile up faster than the network
+     * sends them, so the PC always gets the latest position with fewer bytes.
+     * Pen samples and presses are never merged.
+     */
+    fun coalesce(batch: List<Frame>): List<Frame> {
+        val out = ArrayList<Frame>(batch.size)
+        for (f in batch) {
+            val last = out.lastOrNull()
+            if (f.type == MOUSE && last != null && last.type == MOUSE && f.payload.size == 16 && last.payload.size == 16) {
+                val kind = f.payload[0].toInt()
+                if (kind == last.payload[0].toInt()) {
+                    val a = ByteBuffer.wrap(last.payload)
+                    val b = ByteBuffer.wrap(f.payload)
+                    when (kind) {
+                        MOUSE_MOVE_ABSOLUTE -> { out[out.size - 1] = f; continue }
+                        MOUSE_MOVE_RELATIVE -> {
+                            out[out.size - 1] = Frame(MOUSE, mouse(kind, 0, a.getFloat(4) + b.getFloat(4), a.getFloat(8) + b.getFloat(8), 0f))
+                            continue
+                        }
+                        MOUSE_WHEEL, MOUSE_HWHEEL -> {
+                            out[out.size - 1] = Frame(MOUSE, mouse(kind, 0, 0f, 0f, a.getFloat(12) + b.getFloat(12)))
+                            continue
+                        }
+                    }
+                }
+            }
+            if (isFingerMove(f)) {
+                // Moves of different fingers can be reordered; find this finger's last move.
+                var i = out.size - 1
+                var replaced = false
+                while (i >= 0 && isFingerMove(out[i])) {
+                    if (out[i].payload[1] == f.payload[1]) { out[i] = f; replaced = true; break }
+                    i--
+                }
+                if (replaced) continue
+            }
+            out.add(f)
+        }
+        return out
+    }
+
+    private fun isFingerMove(f: Frame) =
+        f.type == TOUCH && f.payload.size == 16 && f.payload[0].toInt() == TOUCH_MOVE && f.payload[2].toInt() == TOOL_FINGER
 }

@@ -134,6 +134,15 @@ as the S Pen becomes a Windows pen, with pressure, hover, the side button
 - If Wi-Fi or USB drops, the app reconnects by itself for up to two minutes.
   When the PC ends the session it says why.
 - If the PC's resolution changes, the picture follows without stretching.
+- **Data use**: Settings > Picture quality offers Data saver (about 1.5 Mbit/s),
+  Balanced (about 4 Mbit/s, default) and Best. A still screen sends almost
+  nothing, video stops entirely while the app is minimized, and bursts of
+  touch and mouse input are merged before sending.
+- **Mobile hotspot**: works with a phone's hotspot (tablet and PC both joined)
+  and with this tablet's or the PC's own hotspot. The app uses the Wi-Fi that
+  reaches the PC even when that Wi-Fi has no internet. If Windows blocks it on
+  the hotspot network, click **Allow on all networks** on the PC app's
+  Connection tab.
 
 Windows does not let a normal app send input into windows running as
 administrator. To control those, run `androscreen` as administrator too.

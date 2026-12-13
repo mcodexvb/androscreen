@@ -8,7 +8,6 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** The PC ended the session and said why. Not worth retrying automatically. */
@@ -22,6 +21,7 @@ class SetupException(message: String) : java.io.IOException(message)
  * input back. All callbacks arrive on background threads.
  */
 class StreamClient(
+    private val context: android.content.Context,
     private val host: String,
     private val port: Int,
     private val helloInfo: Protocol.HelloInfo,
@@ -43,7 +43,10 @@ class StreamClient(
         fun onDisconnected(error: Throwable?, streamed: Boolean)
     }
 
-    val decoder = VideoDecoder { send(Protocol.REQUEST_KEYFRAME, ByteArray(0)) }
+    val decoder = VideoDecoder(
+        onNeedKeyframe = { send(Protocol.REQUEST_KEYFRAME, ByteArray(0)) },
+        onPause = { send(Protocol.VIDEO_PAUSE, byteArrayOf(if (it) 1 else 0)) },
+    )
     val address: String get() = host
     val portNumber: Int get() = port
     /** The PC's name once known (paired PCs, or after pairing). */
@@ -53,7 +56,8 @@ class StreamClient(
     private val running = AtomicBoolean(false)
     private var socket: java.net.Socket? = null
     private var out: DataOutputStream? = null
-    private val sender = Executors.newSingleThreadExecutor()
+    private val queue = java.util.concurrent.LinkedBlockingQueue<Protocol.Frame>()
+    private var writer: Thread? = null
 
     fun start() {
         running.set(true)
@@ -63,7 +67,7 @@ class StreamClient(
     fun stop() {
         running.set(false)
         try { socket?.close() } catch (ignored: Exception) {}
-        sender.shutdownNow()
+        writer?.interrupt()
         decoder.close()
     }
 
@@ -84,21 +88,32 @@ class StreamClient(
     }
 
     private fun send(type: Int, payload: ByteArray) {
-        val o = out ?: return
         if (!running.get()) return
+        queue.offer(Protocol.Frame(type, payload))
+    }
+
+    /**
+     * Sends queued messages. Everything waiting is merged where possible and
+     * written with one flush, so a burst of input costs one network packet.
+     */
+    private fun writeLoop(o: DataOutputStream) {
+        val batch = ArrayList<Protocol.Frame>()
         try {
-            sender.execute {
-                try {
-                    synchronized(o) {
-                        Protocol.write(o, type, payload)
-                        o.flush()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "send failed", e)
+            while (running.get()) {
+                val first = queue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+                batch.clear()
+                batch.add(first)
+                queue.drainTo(batch)
+                synchronized(o) {
+                    for (f in Protocol.coalesce(batch)) Protocol.write(o, f.type, f.payload)
+                    o.flush()
                 }
             }
-        } catch (ignored: java.util.concurrent.RejectedExecutionException) {
-            // Already stopped.
+        } catch (ignored: InterruptedException) {
+        } catch (e: Exception) {
+            if (running.get()) Log.w(TAG, "send failed", e)
+            // The reader notices the broken connection and reports it.
+            try { socket?.close() } catch (ignored: Exception) {}
         }
     }
 
@@ -108,6 +123,9 @@ class StreamClient(
         try {
             val raw = Socket()
             raw.tcpNoDelay = true
+            // Use the Wi-Fi (or hotspot) network that reaches the PC, even when
+            // Android prefers mobile data because that Wi-Fi has no internet.
+            Networks.bindTo(context, host)?.bindSocket(raw)
             raw.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
             val s = Tls.wrap(raw, host, port)
             socket = s
@@ -133,6 +151,7 @@ class StreamClient(
             }
             if (first.type == Protocol.ERROR) throw HostClosedException(String(first.payload, Charsets.UTF_8))
             if (first.type != Protocol.STREAM_CONFIG) throw java.io.IOException("expected stream config, got ${first.type}")
+            writer = Thread({ writeLoop(o) }, "androscreen-writer").also { it.start() }
             streamConfig(first.payload)
             streamed = true
             startPinger()
@@ -157,7 +176,7 @@ class StreamClient(
             running.set(false)
             try { socket?.close() } catch (ignored: Exception) {}
             decoder.close()
-            sender.shutdownNow()
+            writer?.interrupt()
             listener.onDisconnected(error, streamed)
         }
     }

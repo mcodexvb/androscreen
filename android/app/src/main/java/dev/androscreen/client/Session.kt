@@ -85,7 +85,7 @@ object Session {
         val (host, port, info) = target ?: return
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
-        client = StreamClient(host, port, info, paired, Bound(generation)).also { it.start() }
+        client = StreamClient(app, host, port, info, paired, Bound(generation)).also { it.start() }
     }
 
     private fun setState(s: State) {

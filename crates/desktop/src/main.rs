@@ -335,6 +335,64 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Adds a Windows Firewall rule that lets AndroScreen accept phones on every
+/// network type. Hotspots usually count as "public", where the rule Windows
+/// creates on first run (private only) doesn't apply. Asks for admin rights.
+#[tauri::command]
+async fn allow_all_networks() -> Result<String, String> {
+    firewall::allow_all_networks()
+}
+
+#[cfg(windows)]
+mod firewall {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub fn allow_all_networks() -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe.display().to_string();
+        if exe.contains('"') || exe.contains('\'') {
+            return Err("unexpected program path".into());
+        }
+        // Windows' own rules for this program may block public networks (if
+        // the first-run prompt was cancelled), and block rules win, so replace them.
+        let script = format!(
+            "@echo off\r\n\
+             netsh advfirewall firewall delete rule name=all program=\"{exe}\" >nul 2>&1\r\n\
+             netsh advfirewall firewall add rule name=\"AndroScreen\" dir=in action=allow program=\"{exe}\" enable=yes profile=any >nul || exit /b 1\r\n"
+        );
+        let path = std::env::temp_dir().join("androscreen-firewall.cmd");
+        std::fs::write(&path, script).map_err(|e| e.to_string())?;
+        let ps = format!(
+            "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
+            path.display()
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&path);
+        match status.code() {
+            Some(0) => {
+                log::info!("firewall: AndroScreen allowed on all networks");
+                Ok("Done. Phones can now connect on any network.".into())
+            }
+            Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
+            other => Err(format!("Could not change the firewall (code {other:?}).")),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod firewall {
+    pub fn allow_all_networks() -> Result<String, String> {
+        Ok("Nothing to do on this system.".into())
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open AndroScreen", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Stop sharing", true, None::<&str>)?;
@@ -414,7 +472,8 @@ fn main() {
             set_sharing,
             remove_paired,
             answer_pairing,
-            set_autostart
+            set_autostart,
+            allow_all_networks
         ])
         .setup(move |app| {
             let dir = setup_dir;

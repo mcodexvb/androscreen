@@ -76,6 +76,10 @@
         <span>Allow phones on Wi-Fi <small>Connections are encrypted, and each phone must be paired once.</small></span></label>
       <label class="check"><input type="checkbox" id="discovery">
         <span>Let phones on this network find this PC</span></label>
+      <div class="field">
+        <p class="hint">Using a phone's hotspot, or this PC's Mobile hotspot? Windows often treats those as public networks and blocks AndroScreen there.</p>
+        <div><button id="allow-networks">Allow on all networks</button> <span class="hint" id="allow-result"></span></div>
+      </div>
       <label class="check"><input type="checkbox" id="usb">
         <span>Allow phones on a USB cable <small>Needs USB debugging on the phone and Android platform-tools (adb) on this PC.</small></span></label>
       <div class="field">

@@ -90,6 +90,7 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
 enum Incoming {
     Ping(u64),
     KeyframeRequest,
+    Pause(bool),
 }
 
 fn serve(
@@ -147,6 +148,15 @@ fn serve(
     } else {
         None
     };
+    // The phone may ask for less data than the PC's setting allows.
+    let mut eff = args.clone();
+    if let Some(b) = hello.max_bitrate_kbps.filter(|b| *b >= 300) {
+        eff.bitrate_kbps = eff.bitrate_kbps.min(b);
+    }
+    if let Some(f) = hello.max_fps.filter(|f| *f >= 5) {
+        eff.fps = eff.fps.min(f);
+    }
+    let args = &eff;
     let mut source = match capture::open(args, virtual_monitor.as_ref().map(|v| v.device_name())) {
         Ok(s) => s,
         Err(e) => {
@@ -367,6 +377,7 @@ fn read_loop(
         let event = match msg {
             Message::Ping(t) => Incoming::Ping(t),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
+            Message::VideoPause(p) => Incoming::Pause(p),
             Message::Touch(t) => {
                 if touches.send(input::InputEvent::Touch(t)).is_err() {
                     return;
@@ -421,6 +432,7 @@ fn stream_loop<W: Write>(
     let interval = Duration::from_secs(1) / args.fps.max(1);
     let start = Instant::now();
     let mut have_picture = false;
+    let mut paused = false;
     let mut last_sent = Instant::now();
     let mut sent_frames: u64 = 0;
     let mut sent_bytes: u64 = 0;
@@ -437,6 +449,24 @@ fn stream_loop<W: Write>(
                     answered = true;
                 }
                 Incoming::KeyframeRequest => encoder.force_keyframe(),
+                Incoming::Pause(p) => {
+                    if p != paused {
+                        log::info!(
+                            "video {}",
+                            if p {
+                                "paused (app minimized)"
+                            } else {
+                                "resumed"
+                            }
+                        );
+                    }
+                    paused = p;
+                    if !paused {
+                        encoder.force_keyframe();
+                        // Send a picture right away, even on a still screen.
+                        last_sent = Instant::now() - IDLE_REFRESH;
+                    }
+                }
             }
         }
         // Send pongs right away. Without this they waited in the buffer for the
@@ -488,7 +518,7 @@ fn stream_loop<W: Write>(
             }
         }
 
-        if have_picture && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
+        if have_picture && !paused && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
             let au = encoder.encode(&i420)?;
             if !au.is_empty() {
                 let pts_us = start.elapsed().as_micros() as u64;

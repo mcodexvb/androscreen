@@ -15,7 +15,11 @@ import android.view.Surface
  * decoder starts it waits for the next codec-config packet (the host sends
  * SPS/PPS with every keyframe) and [onNeedKeyframe] asks the host for one.
  */
-class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
+class VideoDecoder(
+    private val onNeedKeyframe: () -> Unit,
+    /** true: nothing to show video on (minimized), so the PC can stop sending it. */
+    private val onPause: (Boolean) -> Unit,
+) {
     private val lock = Object()
     private var surface: Surface? = null
     private var width = 0
@@ -29,17 +33,22 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
         width = w
         height = h
         restart()
+        if (surface == null) onPause(true)
     }
 
     fun attach(s: Surface) = synchronized(lock) {
         if (s === surface && codec != null) return
+        val wasHidden = surface == null
         surface = s
         restart()
+        if (wasHidden) onPause(false)
     }
 
     fun detach() = synchronized(lock) {
+        if (surface == null) return
         surface = null
         release()
+        onPause(true)
     }
 
     fun close() = synchronized(lock) {

@@ -380,8 +380,10 @@ class MainActivity : Activity(), Session.Ui {
         if (Session.client != null) return
         askForNotifications()
         val size = screenSize()
+        val q = settings.quality
         val info = Protocol.HelloInfo(
-            "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi)
+            "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi,
+            q.maxKbps, q.maxFps)
         lastRtt = -1
         Session.connect(host, port, info)
     }
@@ -401,7 +403,7 @@ class MainActivity : Activity(), Session.Ui {
         pcList.removeAllViews()
         pcList.addView(label("Searching…"))
         Thread {
-            val found = try { Discovery.scan() } catch (e: Exception) { emptyList() }
+            val found = try { Discovery.scan(applicationContext) } catch (e: Exception) { emptyList() }
             runOnUiThread { showFound(found) }
         }.start()
     }
@@ -520,6 +522,19 @@ class MainActivity : Activity(), Session.Ui {
             modes.addView(rb)
         }
         box.addView(modes)
+        box.addView(label("Picture quality and data use (applies from the next connection)", 13f), spaced(top = 12f))
+        val qualities = RadioGroup(this)
+        val qIds = mutableMapOf<Int, Settings.Quality>()
+        for (q in Settings.Quality.entries) {
+            val rb = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = q.label
+                isChecked = q == settings.quality
+            }
+            qIds[rb.id] = q
+            qualities.addView(rb)
+        }
+        box.addView(qualities)
         box.addView(label("Trackpad speed", 13f), spaced(top = 12f))
         val speed = SeekBar(this).apply {
             max = 25
@@ -541,6 +556,7 @@ class MainActivity : Activity(), Session.Ui {
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Save") { _, _ ->
                 ids[modes.checkedRadioButtonId]?.let { setInputMode(it) }
+                qIds[qualities.checkedRadioButtonId]?.let { settings.quality = it }
                 settings.trackpadSpeed = 0.5f + speed.progress / 10f
                 gestures.speed = settings.trackpadSpeed
                 settings.autoPip = pip.isChecked

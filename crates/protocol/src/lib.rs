@@ -74,6 +74,9 @@ pub mod msg_type {
     /// Host -> client, JSON [`super::PairResult`].
     pub const PAIR_RESULT: u8 = 0x54;
 
+    /// Client -> host, 1 byte: 1 = the phone can't show video right now
+    /// (minimized), so stop sending it; 0 = resume.
+    pub const VIDEO_PAUSE: u8 = 0x41;
     /// Client -> host, [`super::MouseEvent`].
     pub const MOUSE: u8 = 0x21;
     /// Client -> host, UTF-8 text typed on the phone's keyboard.
@@ -102,6 +105,13 @@ pub struct Hello {
     /// even if it sent a token.
     #[serde(default)]
     pub pair: bool,
+    /// The phone's data-use cap for video in kbit/s; the host uses the lower
+    /// of this and its own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate_kbps: Option<u32>,
+    /// The phone's frame-rate cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
 }
 
 /// Outcome of pairing, sent by the host.
@@ -406,6 +416,7 @@ pub enum Message {
     PairReveal([u8; 32]),
     PairConfirm(bool),
     PairResult(PairResult),
+    VideoPause(bool),
     Mouse(MouseEvent),
     Text(String),
     Key(Key),
@@ -436,6 +447,7 @@ impl Message {
                 PAIR_RESULT,
                 serde_json::to_vec(r).map_err(io::Error::other)?,
             ),
+            Message::VideoPause(p) => (VIDEO_PAUSE, vec![*p as u8]),
             Message::Mouse(m) => (MOUSE, m.encode()),
             Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
             Message::Key(k) => (KEY, vec![*k as u8]),
@@ -467,6 +479,7 @@ impl Message {
             PAIR_REVEAL => Message::PairReveal(bytes32(payload)?),
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
+            VIDEO_PAUSE => Message::VideoPause(payload.first().copied().unwrap_or(0) == 1),
             MOUSE => Message::Mouse(MouseEvent::decode(payload)?),
             TEXT => Message::Text(
                 String::from_utf8(payload.to_vec()).map_err(|_| invalid("text is not UTF-8"))?,
@@ -552,6 +565,8 @@ mod tests {
             density_dpi: 420,
             token: Some("ab".into()),
             pair: true,
+            max_bitrate_kbps: Some(2000),
+            max_fps: None,
         }));
         roundtrip(Message::PairCommit([1; 32]));
         roundtrip(Message::Mouse(MouseEvent {
@@ -569,6 +584,7 @@ mod tests {
             amount: -1.5,
         }));
         roundtrip(Message::Text("héllo 👋".into()));
+        roundtrip(Message::VideoPause(true));
         roundtrip(Message::Key(Key::Enter));
         roundtrip(Message::Error("the PC declined pairing".into()));
         roundtrip(Message::PairNonce([2; 32]));

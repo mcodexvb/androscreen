@@ -13,6 +13,18 @@ class Settings(context: Context) {
             .getOrDefault(InputMode.TOUCH)
         set(v) = prefs.edit().putString("input_mode", v.name).apply()
 
+    /** How much data the video may use. Null values let the PC's setting decide. */
+    enum class Quality(val label: String, val maxKbps: Int?, val maxFps: Int?) {
+        SAVER("Data saver: about 1.5 Mbit/s at most, 24 fps", 1500, 24),
+        BALANCED("Balanced: about 4 Mbit/s at most", 4000, null),
+        BEST("Best: whatever the PC allows", null, null),
+    }
+
+    var quality: Quality
+        get() = runCatching { Quality.valueOf(prefs.getString("quality", "BALANCED")!!) }
+            .getOrDefault(Quality.BALANCED)
+        set(v) = prefs.edit().putString("quality", v.name).apply()
+
     /** 0.5 (slow) to 3.0 (fast). */
     var trackpadSpeed: Float
         get() = prefs.getFloat("trackpad_speed", 1.5f)

@@ -176,6 +176,12 @@ function wire() {
   $("wifi").onchange = (e) => save({ wifi: e.target.checked });
   $("discovery").onchange = (e) => save({ discovery: e.target.checked });
   $("usb").onchange = (e) => save({ usb: e.target.checked });
+  $("allow-networks").onclick = async () => {
+    const out = $("allow-result");
+    text(out, "Confirm the Windows prompt…");
+    try { text(out, await invoke("allow_all_networks")); }
+    catch (e) { text(out, String(e)); }
+  };
   $("adb-path").onchange = (e) => save({ adb_path: e.target.value.trim() || "adb" });
   $("port").onchange = (e) => {
     const p = Number(e.target.value);

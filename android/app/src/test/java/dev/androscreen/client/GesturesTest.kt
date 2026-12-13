@@ -50,6 +50,9 @@ class GesturesTest {
         g.up(0, 400)
         assertEquals(listOf("down 1", "up 1"), log.buttons())
         assertTrue(log.events.contains("to 0.30,0.20"))
+        // The button goes down where the finger first touched.
+        val down = log.events.indexOf("down 1")
+        assertEquals("to 0.10,0.20", log.events[down - 1])
     }
 
     @Test
