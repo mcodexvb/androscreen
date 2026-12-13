@@ -148,7 +148,6 @@ cd android
 
 ## Known limitations
 
-- The mouse cursor is not drawn into the video.
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
   encoding (NVENC / Quick Sync / AMF via Media Foundation) is planned.
 - Touch and pen injection are Windows-only; on Linux they are logged.
