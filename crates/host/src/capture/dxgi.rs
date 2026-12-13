@@ -10,7 +10,7 @@ use super::cursor::{self, Shape, ShapeKind};
 use super::FrameSource;
 use crate::convert::BgraFrame;
 use crate::input::Rect;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -189,15 +189,39 @@ impl DesktopDuplication {
     }
 
     /// Desktop Duplication is lost on mode changes, UAC prompts, lock screen,
-    /// etc. Re-open the same output when that happens.
+    /// etc. Re-open the same output when that happens. A new resolution is
+    /// fine: frames are scaled to the stream size, and the touch area follows
+    /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
         log::warn!("desktop duplication lost (mode change, lock screen or UAC); reopening");
-        let fresh = Self::new(self.target.clone())?;
-        if (fresh.width, fresh.height) != (self.width, self.height) {
-            bail!("monitor resolution changed; reconnect the phone to restart the stream");
+        // Right after a mode change the output can refuse duplication for a moment.
+        let mut last_err = None;
+        for _ in 0..40 {
+            match Self::new(self.target.clone()) {
+                Ok(fresh) => {
+                    if (fresh.width, fresh.height) != (self.width, self.height) {
+                        log::info!(
+                            "monitor is now {}x{} (was {}x{}); scaling it to the stream size. \
+                             Reconnect the phone for a pixel-exact picture",
+                            fresh.width,
+                            fresh.height,
+                            self.width,
+                            self.height
+                        );
+                    }
+                    let (shape, at) = (self.pointer_shape.take(), self.pointer_at);
+                    *self = fresh;
+                    self.pointer_shape = shape;
+                    self.pointer_at = at;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
         }
-        *self = fresh;
-        Ok(())
+        Err(last_err.unwrap()).context("the monitor did not come back after a display change")
     }
 
     fn copy_out(&mut self, tex: &ID3D11Texture2D) -> Result<()> {

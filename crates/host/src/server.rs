@@ -166,7 +166,8 @@ fn serve(
     let mut encoder = H264Encoder::new(width, height, args.fps, args.bitrate_kbps)?;
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
-    let touches = input::spawn(source.desktop_rect(), !args.no_input);
+    let touch_area: input::SharedRect = Arc::new(std::sync::Mutex::new(source.desktop_rect()));
+    let touches = input::spawn(touch_area.clone(), !args.no_input);
     let reader_thread = {
         let closed = closed.clone();
         std::thread::spawn(move || {
@@ -182,6 +183,7 @@ fn serve(
         &rx,
         &closed,
         args.fps,
+        &touch_area,
         ctl,
     );
     if let Ok(mut w) = writer.into_inner() {
@@ -341,6 +343,7 @@ fn read_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_loop<W: Write>(
     source: &mut dyn capture::FrameSource,
     encoder: &mut H264Encoder,
@@ -348,6 +351,7 @@ fn stream_loop<W: Write>(
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     fps: u32,
+    touch_area: &input::SharedRect,
     ctl: &Control,
 ) -> Result<()> {
     let (w, h) = encoder.size();
@@ -387,6 +391,15 @@ fn stream_loop<W: Write>(
             }
             None => false,
         };
+        // The monitor may have moved or changed resolution.
+        {
+            let rect = source.desktop_rect();
+            let mut area = touch_area.lock().unwrap();
+            if *area != rect {
+                log::info!("touch area is now {rect:?}");
+                *area = rect;
+            }
+        }
 
         if have_picture && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
             let au = encoder.encode(&i420)?;
