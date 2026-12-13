@@ -47,6 +47,12 @@ struct Status {
     notice: Option<String>,
     /// USB (adb reverse) state: None = off, Some(Ok) / Some(Err(message)).
     usb: Option<Result<(), String>>,
+    /// Addresses a paired tablet can use from the internet.
+    internet: Vec<String>,
+    /// The router opened a port for us (UPnP).
+    upnp: bool,
+    /// Why the internet way in may not work, if we know.
+    internet_note: String,
 }
 
 struct App {
@@ -165,7 +171,19 @@ impl Observer for StatusObserver {
                         s.error = error;
                     }
                 }
-                Event::Stopped => s.listening = false,
+                Event::Internet {
+                    addresses,
+                    upnp,
+                    note,
+                } => {
+                    s.internet = addresses;
+                    s.upnp = upnp;
+                    s.internet_note = note;
+                }
+                Event::Stopped => {
+                    s.listening = false;
+                    s.internet.clear();
+                }
             }
         }
         changed(app);
@@ -272,8 +290,10 @@ async fn get_state(app: AppHandle, state: State<'_, App>) -> Result<Snapshot, St
             String::new()
         } else {
             let port = state.settings.lock().unwrap().port;
+            let internet = state.status.lock().unwrap().internet.clone();
             let link = qr::link(
                 &addrs,
+                &internet,
                 port,
                 &state.identity.name,
                 &state.identity.fingerprint_hex(),

@@ -40,6 +40,13 @@ pub enum Event {
         device: Option<String>,
         error: Option<String>,
     },
+    /// Where a paired tablet can reach this PC from the internet
+    /// (`ip:port`), whether the router opened the port, and a hint if not.
+    Internet {
+        addresses: Vec<String>,
+        upnp: bool,
+        note: String,
+    },
     /// The host stopped listening.
     Stopped,
 }
@@ -83,14 +90,31 @@ pub struct Service {
     wake_addr: SocketAddr,
     thread: Option<JoinHandle<()>>,
     discovery: Option<JoinHandle<()>>,
+    internet: Option<JoinHandle<()>>,
+}
+
+fn dual_stack_listener(port: u16) -> Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+    s.set_only_v6(false)?;
+    #[cfg(not(windows))]
+    s.set_reuse_address(true)?;
+    s.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    s.listen(16)?;
+    Ok(s.into())
 }
 
 impl Service {
     /// Starts listening in the background. Fails right away if the port
     /// can't be opened.
     pub fn start(args: Args, host: Host, observer: Arc<dyn Observer>) -> Result<Self> {
-        let listener = TcpListener::bind((args.bind, args.port))
-            .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
+        let listener = if args.internet && args.bind == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+            // One socket for IPv4 and IPv6, so IPv6 tablets can reach us too.
+            dual_stack_listener(args.port)
+        } else {
+            TcpListener::bind((args.bind, args.port)).map_err(Into::into)
+        }
+        .with_context(|| format!("listening on {}:{}", args.bind, args.port))?;
         let port = listener.local_addr()?.port();
         if args.extend && !args.keep_display {
             crate::extend::tidy();
@@ -112,6 +136,9 @@ impl Service {
         } else {
             None
         };
+        let internet = (args.internet && !args.bind.is_loopback())
+            .then(|| crate::internet::spawn(port, control.clone()))
+            .flatten();
         log::info!(
             "\"{}\" waiting for a phone on {}:{port} (certificate {})",
             host.identity.name,
@@ -142,6 +169,7 @@ impl Service {
             wake_addr: SocketAddr::new(wake_ip, port),
             thread: Some(thread),
             discovery,
+            internet,
         })
     }
 
@@ -179,6 +207,10 @@ impl Service {
         let _ = thread.join();
         if let Some(d) = self.discovery.take() {
             let _ = d.join();
+        }
+        // Closes the router port again.
+        if let Some(i) = self.internet.take() {
+            let _ = i.join();
         }
     }
 }

@@ -27,6 +27,17 @@ object Networks {
         }
     }
 
+    /** Whether [host] is a LAN, link-local, loopback or carrier-grade (100.64/10) address. */
+    fun isLocalAddress(host: String): Boolean = try {
+        val a = InetAddress.getByName(host)
+        val b = a.address
+        a.isSiteLocalAddress || a.isLinkLocalAddress || a.isLoopbackAddress ||
+            (b.size == 4 && (b[0].toInt() and 0xff) == 100 && (b[1].toInt() and 0xc0) == 64) ||
+            (b.size == 16 && (b[0].toInt() and 0xfe) == 0xfc)
+    } catch (e: Exception) {
+        false
+    }
+
     /** The local network whose subnet contains [host], or null to use the default route. */
     fun bindTo(context: Context, host: String): Network? = try {
         val addr = InetAddress.getByName(host)

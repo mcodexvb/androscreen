@@ -15,6 +15,7 @@ mod hwenc;
 pub mod identity;
 mod ink;
 mod input;
+mod internet;
 mod media;
 pub mod server;
 pub mod service;
@@ -100,6 +101,11 @@ pub struct Args {
     /// Don't share the clipboard with the phone.
     #[arg(long)]
     pub no_clipboard: bool,
+
+    /// Let paired tablets connect from the internet: listen on IPv6 too and
+    /// ask the router to open the port (UPnP). Pairing stays local-only.
+    #[arg(long)]
+    pub internet: bool,
 
     /// Don't answer LAN discovery broadcasts (phones must type the address).
     #[arg(long)]

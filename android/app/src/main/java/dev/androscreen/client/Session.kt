@@ -284,7 +284,15 @@ object Session {
         val t = target
         val c = client
         if (t != null && c != null) {
-            settings.lastPc = Settings.LastPc(t.first, t.second, c.hostName ?: t.first)
+            val old = settings.lastPc
+            val fp = c.peerFingerprint
+            // Keep the local address as "last used" when this session came in
+            // over the internet; the internet addresses are stored per PC.
+            settings.lastPc = if (!Networks.isLocalAddress(t.first) && old != null && old.fingerprint == fp) {
+                old.copy(name = c.hostName ?: old.name)
+            } else {
+                Settings.LastPc(t.first, t.second, c.hostName ?: t.first, fp)
+            }
         }
         if (state != State.STREAMING) setState(State.STREAMING)
         ui?.onVideoSize(width, height)

@@ -1,22 +1,34 @@
 //! The "scan to connect" QR code shown in the Phones tab. It carries the
 //! PC's addresses, port, name and certificate fingerprint, so the tablet can
 //! find the PC without discovery (handy on hotspots) and knows it reached the
-//! right one before pairing.
+//! right one before pairing. With internet access on, it also carries the
+//! addresses a paired tablet can use from outside (`i=`, each with its port).
 
 use std::net::Ipv4Addr;
 
-/// `androscreen://connect?a=<ip>,<ip>&p=<port>&n=<name>&f=<sha-256 hex>`
-pub fn link(addrs: &[Ipv4Addr], port: u16, name: &str, fingerprint_hex: &str) -> String {
+/// `androscreen://connect?a=<ip>,<ip>&p=<port>&n=<name>&f=<sha-256 hex>[&i=<ip:port>,…]`
+pub fn link(
+    addrs: &[Ipv4Addr],
+    internet: &[String],
+    port: u16,
+    name: &str,
+    fingerprint_hex: &str,
+) -> String {
     let a = addrs
         .iter()
         .map(|a| a.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    format!(
+    let mut out = format!(
         "androscreen://connect?a={a}&p={port}&n={}&f={}",
         encode(name),
         fingerprint_hex.to_lowercase()
-    )
+    );
+    if !internet.is_empty() {
+        out.push_str("&i=");
+        out.push_str(&encode(&internet.join(",")));
+    }
+    out
 }
 
 fn encode(s: &str) -> String {
@@ -70,6 +82,7 @@ mod tests {
     fn link_format() {
         let l = link(
             &[Ipv4Addr::new(192, 168, 0, 204), Ipv4Addr::new(10, 0, 0, 2)],
+            &[],
             27183,
             "My PC",
             "ABCD",
@@ -79,5 +92,17 @@ mod tests {
             "androscreen://connect?a=192.168.0.204,10.0.0.2&p=27183&n=My%20PC&f=abcd"
         );
         assert!(svg(&l).unwrap().starts_with("<?xml"));
+    }
+
+    #[test]
+    fn link_with_internet_addresses() {
+        let l = link(
+            &[Ipv4Addr::new(192, 168, 0, 204)],
+            &["203.0.113.5:40000".into(), "[2001:db8::1]:27183".into()],
+            27183,
+            "PC",
+            "ab",
+        );
+        assert!(l.ends_with("&i=203.0.113.5%3A40000%2C%5B2001%3Adb8%3A%3A1%5D%3A27183"));
     }
 }

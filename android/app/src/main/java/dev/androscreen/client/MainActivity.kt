@@ -142,7 +142,7 @@ class MainActivity : Activity(), Session.Ui {
 
         val last = settings.lastPc
         if (savedInstanceState == null && Session.state == Session.State.IDLE && settings.autoConnect && last != null) {
-            connect(last.address, last.port)
+            connectLast(last)
         }
         if (Session.state == Session.State.IDLE) scan()
     }
@@ -793,7 +793,7 @@ class MainActivity : Activity(), Session.Ui {
         lastPcBox.removeAllViews()
         val last = settings.lastPc ?: return
         lastPcBox.addView(label("Last used", 13f).apply { typeface = Typeface.DEFAULT_BOLD })
-        lastPcBox.addView(button("Connect to ${last.name}", ACCENT) { connect(last.address, last.port) },
+        lastPcBox.addView(button("Connect to ${last.name}", ACCENT) { connectLast(last) },
             spaced(top = 4f))
     }
 
@@ -913,31 +913,59 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     private fun connectFromQr(link: QrLink) {
-        status.text = "Looking for ${link.name}…"
+        // Remember (or forget) where this PC can be reached from the internet.
+        settings.setInternetAddresses(link.fingerprint, link.internet)
+        val local = link.addresses.map { QrLink.Endpoint(it, link.port) }
+        // The internet addresses only work for a tablet that is already paired.
+        val remote = if (paired.get(link.fingerprint) != null) link.internet else emptyList()
+        reachAndConnect(link.name, local, remote, link.fingerprint)
+    }
+
+    /** "Connect to <last PC>": its local address first, then its internet addresses. */
+    private fun connectLast(last: Settings.LastPc) {
+        val fp = last.fingerprint
+        val remote = if (fp != null && paired.get(fp) != null) settings.internetAddresses(fp) else emptyList()
+        if (remote.isEmpty()) {
+            connect(last.address, last.port, fp)
+            return
+        }
+        reachAndConnect(last.name, listOf(QrLink.Endpoint(last.address, last.port)), remote, fp)
+    }
+
+    /**
+     * Tries every address at once and connects to the first one that
+     * answers, preferring the local network over the internet.
+     */
+    private fun reachAndConnect(name: String, local: List<QrLink.Endpoint>, remote: List<QrLink.Endpoint>, fingerprint: String?) {
+        status.text = "Looking for $name…"
         status.setTextColor(TEXT_DIM)
         Thread {
-            // Try the PC's addresses together and take the first that answers.
-            val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
-            val threads = link.addresses.map { addr ->
+            val all = local + remote
+            val ok = java.util.concurrent.ConcurrentHashMap.newKeySet<QrLink.Endpoint>()
+            val threads = all.map { ep ->
                 Thread {
                     try {
                         java.net.Socket().use { s ->
-                            Networks.bindTo(this, addr)?.bindSocket(s)
-                            s.connect(java.net.InetSocketAddress(addr, link.port), 2500)
-                            found.compareAndSet(null, addr)
+                            Networks.bindTo(this, ep.host)?.bindSocket(s)
+                            s.connect(java.net.InetSocketAddress(ep.host, ep.port), if (ep in local) 2500 else 4000)
+                            ok.add(ep)
                         }
                     } catch (ignored: Exception) {}
                 }.also { it.start() }
             }
             threads.forEach { it.join() }
-            val host = found.get()
+            val pick = all.firstOrNull { it in ok }
             runOnUiThread {
-                if (host == null) {
-                    status.text = "Couldn't reach ${link.name}. Make sure AndroScreen is sharing on the PC and both are on the same Wi-Fi or hotspot."
+                if (pick == null) {
+                    status.text = if (remote.isEmpty()) {
+                        "Couldn't reach $name. Make sure AndroScreen is sharing on the PC and both are on the same Wi-Fi or hotspot."
+                    } else {
+                        "Couldn't reach $name, on this network or over the internet. Make sure AndroScreen is sharing on the PC."
+                    }
                     status.setTextColor(Color.rgb(252, 165, 165))
                 } else if (Session.state == Session.State.IDLE) {
-                    hostField.setText(host)
-                    connect(host, link.port, link.fingerprint)
+                    hostField.setText(pick.host)
+                    connect(pick.host, pick.port, fingerprint)
                 }
             }
         }.start()
