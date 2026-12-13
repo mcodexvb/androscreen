@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Set by CI when the signing secrets exist; see .github/workflows/ci.yml.
+val privateKeystore = System.getenv("ANDROSCREEN_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
+
 android {
     namespace = "dev.androscreen.client"
     compileSdk = 36
@@ -16,22 +19,33 @@ android {
     }
 
     signingConfigs {
-        // A fixed, committed debug key so every build (local or CI) can be
-        // installed over the previous one. Not for store releases.
+        // The committed debug key: fine for local builds, but anyone can sign
+        // with it, so builds people install come from the private key below.
         getByName("debug") {
             storeFile = file("debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        // The private key, provided by CI from repository secrets.
+        if (privateKeystore != null) {
+            create("private") {
+                storeFile = privateKeystore
+                storePassword = System.getenv("ANDROSCREEN_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROSCREEN_KEY_ALIAS") ?: "androscreen"
+                keyPassword = System.getenv("ANDROSCREEN_KEYSTORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
+        val signing = signingConfigs.findByName("private") ?: signingConfigs.getByName("debug")
+        debug {
+            signingConfig = signing
+        }
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the release APK installs directly
-            // while there is no real signing key yet.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signing
         }
     }
 
