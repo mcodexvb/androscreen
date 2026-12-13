@@ -168,7 +168,7 @@ administrator. To control those, run `androscreen` as administrator too.
 
 ### Connect with a QR code
 
-The PC app's **Phones** tab shows a QR code. On the tablet tap **Scan QR code** and point it at it. The code holds the PC's addresses and its security fingerprint, so the tablet finds the PC even where searching doesn't work (phone hotspots) and knows it reached the right PC; you only accept the tablet on the PC. Scanning uses Google Play services (no camera permission needed).
+The PC app's **Home** page shows a QR code. On the tablet tap **Scan QR code** and point it at it. The code holds the PC's addresses and its security fingerprint, so the tablet finds the PC even where searching doesn't work (phone hotspots) and knows it reached the right PC; you only accept the tablet on the PC. Scanning uses Google Play services (no camera permission needed).
 
 ### Presentation mode
 

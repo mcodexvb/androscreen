@@ -251,7 +251,9 @@ fn check_usb(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
+// Async so it runs off the window's thread: listing monitors and network
+// addresses takes a moment, and the window refreshes every two seconds.
+async fn get_state(app: AppHandle, state: State<'_, App>) -> Result<Snapshot, String> {
     let fp = state.identity.fingerprint_hex().to_uppercase();
     let fingerprint = fp
         .as_bytes()
@@ -277,7 +279,7 @@ fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
             qr::svg(&link).unwrap_or_default()
         }
     };
-    Snapshot {
+    Ok(Snapshot {
         version: env!("CARGO_PKG_VERSION"),
         pc_name: state.identity.name.clone(),
         fingerprint,
@@ -298,7 +300,7 @@ fn get_state(app: AppHandle, state: State<'_, App>) -> Snapshot {
         pairing: state.approver.pending(),
         log: logger::recent(),
         qr_svg,
-    }
+    })
 }
 
 #[tauri::command]
