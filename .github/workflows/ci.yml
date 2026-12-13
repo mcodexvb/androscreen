@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: androscreen-windows
+          path: target/release/androscreen.exe
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: androscreen-android
+          path: android/app/build/outputs/apk/debug/*.apk
+
+  # Publishes the PR's builds as a pre-release so they can be downloaded
+  # without signing in to GitHub (workflow artifacts need a signed-in user).
+  test-build-release:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [rust-windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pr-${{ github.event.pull_request.number }}-build
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+      - name: Publish pre-release
+        run: |
+          mv dist/androscreen-android/*.apk dist/androscreen.apk
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+            --target "${{ github.event.pull_request.head.sha }}" \
+            --title "Test build for PR #${{ github.event.pull_request.number }}" \
+            --notes "Unreviewed test build of ${{ github.event.pull_request.head.sha }}. Not a release." \
+            dist/androscreen-windows/androscreen.exe dist/androscreen.apk

@@ -1,0 +1,86 @@
+//! H.264 encoding.
+//!
+//! Milestone 1 uses OpenH264 (software, built from source) because it works the
+//! same on Windows and Linux and needs no drivers. A hardware encoder (Media
+//! Foundation / NVENC / QSV / AMF) is planned to replace it for lower CPU use.
+
+use anyhow::{Context, Result};
+use openh264::encoder::{
+    BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType,
+};
+use openh264::formats::YUVSlices;
+use openh264::OpenH264API;
+
+pub struct H264Encoder {
+    inner: Encoder,
+    width: u32,
+    height: u32,
+}
+
+impl H264Encoder {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(bitrate_kbps.saturating_mul(1000)))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            // OpenH264 can only hold the bitrate if it may skip frames.
+            .skip_frames(true)
+            // Not supported for screen content; set explicitly to avoid warnings.
+            .adaptive_quantization(false)
+            .background_detection(false)
+            // A keyframe every ~4 s so a lost packet heals on its own.
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 4));
+        let inner = Encoder::with_api_config(OpenH264API::from_source(), config)
+            .context("creating OpenH264 encoder")?;
+        Ok(Self {
+            inner,
+            width,
+            height,
+        })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn force_keyframe(&mut self) {
+        self.inner.force_intra_frame();
+    }
+
+    /// Encodes one I420 frame (`width * height * 3 / 2` bytes) and returns the
+    /// Annex-B access unit. It may be empty if the encoder skipped the frame.
+    pub fn encode(&mut self, i420: &[u8]) -> Result<Vec<u8>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (y, uv) = i420.split_at(w * h);
+        let (u, v) = uv.split_at(w * h / 4);
+        let yuv = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
+        let bitstream = self.inner.encode(&yuv).context("encoding frame")?;
+        Ok(bitstream.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use androscreen_protocol::h264::split_parameter_sets;
+
+    #[test]
+    fn first_frame_is_idr_with_parameter_sets() {
+        let (w, h) = (320, 240);
+        let mut enc = H264Encoder::new(w, h, 30, 2000).unwrap();
+        let frame = vec![128u8; (w * h * 3 / 2) as usize];
+        let au = enc.encode(&frame).unwrap();
+        let (params, rest, idr) = split_parameter_sets(&au);
+        assert!(!params.is_empty(), "expected SPS/PPS on first frame");
+        assert!(!rest.is_empty());
+        assert!(idr);
+
+        let au2 = enc.encode(&frame).unwrap();
+        let (params2, _, idr2) = split_parameter_sets(&au2);
+        assert!(
+            params2.is_empty() && !idr2,
+            "second frame should be a P-frame"
+        );
+    }
+}

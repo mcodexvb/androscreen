@@ -1,0 +1,98 @@
+//! AndroScreen PC host.
+//!
+//! Milestone 1: mirror one PC monitor to an Android phone over USB (via
+//! `adb reverse`) or Wi-Fi. Touch events from the phone are received and
+//! logged; injecting them into Windows comes in milestone 2.
+
+mod adb;
+mod capture;
+mod convert;
+mod encoder;
+mod server;
+
+use anyhow::Result;
+use clap::{Parser, ValueEnum};
+use std::net::IpAddr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SourceKind {
+    /// Capture a real monitor (Windows only for now).
+    Screen,
+    /// Synthetic moving pattern; works on any OS, handy for testing the phone app.
+    TestPattern,
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "androscreen",
+    version,
+    about = "Use an Android phone as a screen for this PC"
+)]
+pub struct Args {
+    /// Address to listen on. Keep 127.0.0.1 for USB (adb reverse); use 0.0.0.0
+    /// to let a phone on the same Wi-Fi connect directly.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: IpAddr,
+
+    /// TCP port to listen on.
+    #[arg(long, default_value_t = androscreen_protocol::DEFAULT_PORT)]
+    pub port: u16,
+
+    /// What to stream.
+    #[arg(long, value_enum, default_value_t = default_source())]
+    pub source: SourceKind,
+
+    /// Index of the monitor to mirror (see --list-displays).
+    #[arg(long, default_value_t = 0)]
+    pub display: usize,
+
+    /// List monitors and exit.
+    #[arg(long)]
+    pub list_displays: bool,
+
+    /// Target frames per second.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=120))]
+    pub fps: u32,
+
+    /// Video bitrate in kbit/s.
+    #[arg(long, default_value_t = 8000)]
+    pub bitrate_kbps: u32,
+
+    /// Cap for the longer side of the video, in pixels.
+    #[arg(long, default_value_t = 1920)]
+    pub max_size: u32,
+
+    /// Run `adb reverse` so a USB-connected phone can reach this PC.
+    #[arg(long)]
+    pub adb: bool,
+
+    /// Path to adb, if it is not on PATH.
+    #[arg(long, default_value = "adb")]
+    pub adb_path: String,
+}
+
+fn default_source() -> SourceKind {
+    if cfg!(windows) {
+        SourceKind::Screen
+    } else {
+        SourceKind::TestPattern
+    }
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let args = Args::parse();
+
+    if args.list_displays {
+        for (i, d) in capture::list_displays()?.iter().enumerate() {
+            println!("{i}: {d}");
+        }
+        return Ok(());
+    }
+
+    if args.adb {
+        adb::reverse(&args.adb_path, args.port)?;
+    }
+
+    server::run(&args)
+}
