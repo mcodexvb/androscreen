@@ -287,7 +287,7 @@ mod tests {
 
     fn gradient(w: u32, h: u32) -> Vec<u8> {
         let mut data = vec![0u8; (w * h * 4) as usize];
-        for (i, px) in data.chunks_exact_mut(4).enumerate() {
+        for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i as u32 % w, i as u32 / w);
             px.copy_from_slice(&[(x * 7) as u8, (y * 3) as u8, ((x + y) * 5) as u8, 255]);
         }
