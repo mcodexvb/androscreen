@@ -176,6 +176,10 @@ administrator. To control those, run `androscreen` as administrator too.
 
 The PC app's **Home** page shows a QR code. On the tablet tap **Scan QR code** and point it at it. The code holds the PC's addresses and its security fingerprint, so the tablet finds the PC even where searching doesn't work (phone hotspots) and knows it reached the right PC; you only accept the tablet on the PC. Scanning uses Google Play services (no camera permission needed).
 
+### Tools for the app you're using
+
+The tablet knows which app is in front on the PC (only the program's name and type are sent, never window titles) and puts tools for it at the top of the quick menu: PowerPoint, browsers (back, tabs, zoom), Word and Notepad (bold, italic, find), Excel (sheets, fill down), drawing apps (brush, eraser, undo, zoom), PDF readers (pages, annotate), video players (play/pause, seek), code editors and File Explorer. When a PowerPoint slide show starts, the presenter bar opens by itself and closes when the show ends. Turn this off in Settings ("Show tools for the app I'm using on the PC").
+
 ### Presentation mode
 
 Open the quick menu and tap **Present**. The laptop can stay at the projector while you walk around with the tablet (Wi-Fi or a phone hotspot).

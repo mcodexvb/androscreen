@@ -103,6 +103,8 @@ pub mod msg_type {
     pub const SELECT_DISPLAY: u8 = 0x78;
     /// Client -> host, [`super::InkEvent`]: ink drawn over the PC's screen.
     pub const INK: u8 = 0x79;
+    /// Host -> client, JSON [`super::AppContext`]: the app in front on the PC changed.
+    pub const APP_CONTEXT: u8 = 0x7A;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -597,6 +599,22 @@ pub struct Displays {
     pub current: u32,
 }
 
+/// The app in front on the PC, so the phone can offer tools for it. Only the
+/// program and its kind are sent, never window titles.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppContext {
+    /// Executable name, lowercase, e.g. "powerpnt.exe". Empty if unknown.
+    pub exe: String,
+    /// Friendly name, e.g. "PowerPoint".
+    pub name: String,
+    /// "presentation", "browser", "document", "spreadsheet", "drawing",
+    /// "pdf", "media", "code", "files" or "other".
+    pub kind: String,
+    /// A full-screen slide show is running.
+    #[serde(default)]
+    pub slideshow: bool,
+}
+
 /// Announces a file the sender is about to send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -641,6 +659,7 @@ pub enum Message {
     Displays(Displays),
     SelectDisplay(u8),
     Ink(InkEvent),
+    AppContext(AppContext),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -677,6 +696,10 @@ impl Message {
             Message::Displays(d) => (DISPLAYS, serde_json::to_vec(d).map_err(io::Error::other)?),
             Message::SelectDisplay(i) => (SELECT_DISPLAY, vec![*i]),
             Message::Ink(e) => (INK, e.encode()),
+            Message::AppContext(c) => (
+                APP_CONTEXT,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -734,6 +757,7 @@ impl Message {
             },
             DISPLAYS => Message::Displays(serde_json::from_slice(payload).map_err(json_err)?),
             SELECT_DISPLAY => Message::SelectDisplay(payload.first().copied().unwrap_or(0)),
+            APP_CONTEXT => Message::AppContext(serde_json::from_slice(payload).map_err(json_err)?),
             INK => match InkEvent::decode(payload) {
                 Ok(e) => Message::Ink(e),
                 Err(_) => Message::Unknown(INK),
@@ -864,6 +888,12 @@ mod tests {
             current: 1,
         }));
         roundtrip(Message::SelectDisplay(1));
+        roundtrip(Message::AppContext(AppContext {
+            exe: "powerpnt.exe".into(),
+            name: "PowerPoint".into(),
+            kind: "presentation".into(),
+            slideshow: true,
+        }));
         roundtrip(Message::Ink(InkEvent {
             kind: InkKind::Begin,
             color: [239, 68, 68, 255],

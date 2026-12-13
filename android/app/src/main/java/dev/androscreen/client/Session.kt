@@ -23,6 +23,8 @@ object Session {
         fun onRoundTrip(ms: Long)
         /** Blocks the connection thread until the user answers. Called off the main thread. */
         fun confirmPairing(code: String, identityChanged: Boolean): Boolean
+        /** The app in front on the PC changed. */
+        fun onAppContext(previous: AppTools.Context?, now: AppTools.Context) {}
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -85,6 +87,7 @@ object Session {
     private fun start() {
         val (host, port, info, fingerprint) = target ?: return
         displays = emptyList()
+        appContext = null
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
         client = StreamClient(app, host, port, info, paired, Bound(generation), fingerprint).also { it.start() }
@@ -148,6 +151,16 @@ object Session {
             }
         }
 
+        override fun onAppContext(context: AppTools.Context) {
+            main.post {
+                if (current()) {
+                    val previous = appContext
+                    appContext = context
+                    ui?.onAppContext(previous, context)
+                }
+            }
+        }
+
         override fun onFileReceived(name: String) {
             main.post { toast("Received $name (in Downloads/AndroScreen)") }
         }
@@ -156,6 +169,10 @@ object Session {
             main.post { if (error != null) toast("Could not send $name: $error") }
         }
     }
+
+    /** The app in front on the PC, once the PC has said. */
+    var appContext: AppTools.Context? = null
+        private set
 
     /** Mirror mode: the PC's monitors (empty if there's only one, or in second-screen mode). */
     var displays: List<String> = emptyList()

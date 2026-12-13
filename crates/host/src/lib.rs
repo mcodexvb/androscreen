@@ -3,6 +3,7 @@
 
 mod adapt;
 pub mod adb;
+mod appctx;
 pub mod approve;
 mod capture;
 mod convert;

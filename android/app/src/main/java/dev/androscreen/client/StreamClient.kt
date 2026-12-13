@@ -52,6 +52,8 @@ class StreamClient(
         fun onFileReceived(name: String) {}
         /** Mirror mode: the PC's monitors, and which one is shown. */
         fun onDisplays(names: List<String>, current: Int) {}
+        /** The app in front on the PC changed. */
+        fun onAppContext(context: AppTools.Context) {}
         /** A file finished sending (or failed, with [error]). */
         fun onFileSent(name: String, error: String?) {}
     }
@@ -247,6 +249,11 @@ class StreamClient(
                         listener.onDisplays(List(arr.length()) { arr.getString(it) }, o.optInt("current", 0))
                     }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
+                    Protocol.APP_CONTEXT -> {
+                        val o = JSONObject(String(frame.payload, Charsets.UTF_8))
+                        listener.onAppContext(AppTools.Context(o.optString("exe"), o.optString("name"),
+                            o.optString("kind", "other"), o.optBoolean("slideshow")))
+                    }
                     Protocol.FILE_OFFER -> incoming.offer(frame.payload)
                     Protocol.FILE_DATA -> incoming.data(frame.payload)
                     Protocol.FILE_END -> incoming.end(frame.payload)?.let { listener.onFileReceived(it) }

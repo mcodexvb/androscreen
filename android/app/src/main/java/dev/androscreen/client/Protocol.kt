@@ -41,6 +41,7 @@ object Protocol {
     const val DISPLAYS: Int = 0x77
     const val SELECT_DISPLAY: Int = 0x78
     const val INK: Int = 0x79
+    const val APP_CONTEXT: Int = 0x7A
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

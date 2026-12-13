@@ -288,7 +288,13 @@ class MainActivity : Activity(), Session.Ui {
         fun shortcut(label: String, mods: Int, key: Int) =
             QuickMenu.Item(label) { Session.client?.sendShortcut(mods, key) }
         val ctrl = Protocol.MOD_CTRL
-        return listOf(
+        // Tools for the app in front on the PC come first.
+        val ctx = Session.appContext
+        val forApp = if (ctx != null && settings.adaptToApp) {
+            AppTools.forContext(ctx).map { t -> QuickMenu.Item(t.label) { runTool(t.action) } }
+        } else emptyList()
+        val appSection = if (forApp.isEmpty()) emptyList() else listOf(QuickMenu.Section(ctx!!.name, forApp))
+        return appSection + listOf(
             QuickMenu.Section("Input", listOf(
                 QuickMenu.Item("Trackpad", { inputMode == Settings.InputMode.TRACKPAD }) {
                     setInputMode(Settings.InputMode.TRACKPAD)
@@ -339,6 +345,41 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Disconnect") { menu.close(); confirmDisconnect() },
             )),
         )
+    }
+
+    private fun runTool(a: AppTools.Action) {
+        val c = Session.client ?: return
+        when (a) {
+            is AppTools.Action.Shortcut -> c.sendShortcut(a.mods, a.key)
+            is AppTools.Action.Zoom -> {
+                c.sendCombo(Protocol.COMBO_DOWN, Protocol.MOD_CTRL, 0)
+                c.sendMouse(Protocol.MOUSE_WHEEL, 0, 0f, 0f, a.direction.toFloat())
+                c.sendCombo(Protocol.COMBO_UP, Protocol.MOD_CTRL, 0)
+            }
+            AppTools.Action.Present -> { menu.close(); if (!presenting) setPresenting(true) }
+            AppTools.Action.Draw -> { menu.close(); if (!drawing) setDrawing(true) }
+        }
+    }
+
+    /** True if the presenter bar opened by itself for a slide show. */
+    private var autoPresented = false
+
+    override fun onAppContext(previous: AppTools.Context?, now: AppTools.Context) {
+        menu.setSections(menuSections())
+        if (!settings.adaptToApp) return
+        val wasShow = previous?.slideshow == true
+        if (now.slideshow && !wasShow && !presenting) {
+            setPresenting(true)
+            autoPresented = true
+            if (presentStart == 0L) { presentStart = android.os.SystemClock.elapsedRealtime(); tick.run() }
+            // Match PowerPoint's pointer to the tool picked here.
+            handler.postDelayed({ if (presenting) setPenTool(penTool) }, 800)
+            Session.toast("Slide show started: presenter controls are open")
+        } else if (wasShow && !now.slideshow && now.exe == previous?.exe && autoPresented && presenting) {
+            // The show ended (back in PowerPoint's editor).
+            autoPresented = false
+            setPresenting(false)
+        }
     }
 
     private fun buildDrawing() {
@@ -464,6 +505,7 @@ class MainActivity : Activity(), Session.Ui {
 
     private fun setPresenting(on: Boolean) {
         presenting = on
+        if (!on) autoPresented = false
         gestures.cancel()
         if (on) {
             if (drawing) setDrawing(false)
@@ -1015,6 +1057,7 @@ class MainActivity : Activity(), Session.Ui {
         val statsBox = check("Show size and delay in the corner", settings.showStats)
         val reconnect = check("Reconnect by itself if the connection drops", settings.autoReconnect)
         val clip = check("Share the clipboard with the PC", settings.shareClipboard)
+        val adapt = check("Show tools for the app I'm using on the PC", settings.adaptToApp)
         val auto = check("Connect to the last PC when the app opens", settings.autoConnect)
 
         AlertDialog.Builder(this)
@@ -1031,6 +1074,7 @@ class MainActivity : Activity(), Session.Ui {
                 settings.showStats = statsBox.isChecked
                 settings.autoReconnect = reconnect.isChecked
                 settings.shareClipboard = clip.isChecked
+                settings.adaptToApp = adapt.isChecked
                 settings.autoConnect = auto.isChecked
                 refresh()
             }

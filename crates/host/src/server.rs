@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 /// Re-send the last picture at least this often, so the phone can tell a
 /// still screen from a dead connection.
 const IDLE_REFRESH: Duration = Duration::from_secs(1);
+/// How often the app in front is checked.
+const APP_CHECK: Duration = Duration::from_millis(500);
+
 /// Kernel send buffer per connection; see `serve`.
 const SEND_BUFFER: usize = 160 * 1024;
 
@@ -538,6 +541,8 @@ fn stream_loop<W: Write>(
     let mut sent_frames: u64 = 0;
     let mut sent_bytes: u64 = 0;
     let mut last_stats = Instant::now();
+    let mut app: Option<androscreen_protocol::AppContext> = None;
+    let mut last_app_check = Instant::now() - APP_CHECK;
 
     while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
@@ -727,6 +732,18 @@ fn stream_loop<W: Write>(
                 write_message(writer, &m)?;
             }
             writer.flush()?;
+        }
+        // Tell the phone which app is in front, so it can offer tools for it.
+        if last_app_check.elapsed() >= APP_CHECK {
+            last_app_check = Instant::now();
+            if let Some(c) = crate::appctx::current() {
+                if app.as_ref() != Some(&c) {
+                    log::debug!("app in front: {} ({})", c.name, c.kind);
+                    write_message(writer, &Message::AppContext(c.clone()))?;
+                    writer.flush()?;
+                    app = Some(c);
+                }
+            }
         }
         if last_stats.elapsed() >= Duration::from_secs(5) {
             let secs = last_stats.elapsed().as_secs_f64();
