@@ -92,11 +92,11 @@ dependencies = [
 
 [[package]]
 name = "androscreen-camshare"
-version = "0.3.19"
+version = "0.3.20"
 
 [[package]]
 name = "androscreen-desktop"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "androscreen-host",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-host"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "androscreen-camshare",
  "androscreen-protocol",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-protocol"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-punch"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -166,14 +166,17 @@ dependencies = [
  "jni 0.21.1",
  "log",
  "mainline",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "tungstenite",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "androscreen-vcam"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "androscreen-camshare",
  "windows",
@@ -4198,6 +4201,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5063,6 +5077,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.5",
+ "sha1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5445,6 +5475,15 @@ dependencies = [
  "pkg-config",
  "soup3-sys",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

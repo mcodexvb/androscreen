@@ -19,6 +19,7 @@ mod internet;
 mod media;
 mod pcaudio;
 mod privacy;
+mod relay;
 pub mod server;
 pub mod service;
 pub mod share;
@@ -118,6 +119,11 @@ pub struct Args {
     /// ask the router to open the port (UPnP). Pairing stays local-only.
     #[arg(long)]
     pub internet: bool,
+
+    /// Cloud relay (https://…, see relay/) for when a paired tablet can't
+    /// reach this PC directly or by hole punching. Used with --internet.
+    #[arg(long)]
+    pub relay: Option<String>,
 
     /// Don't answer LAN discovery broadcasts (phones must type the address).
     #[arg(long)]

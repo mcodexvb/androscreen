@@ -22,6 +22,11 @@ getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jni = { version = "0.21", optional = true, default-features = false }
+# Relay fallback: WebSocket over our own rustls (ring), so nothing needs a
+# C toolchain on Android.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = { version = "0.15", default-features = false }

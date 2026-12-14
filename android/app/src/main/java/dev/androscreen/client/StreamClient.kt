@@ -343,9 +343,15 @@ class StreamClient(
                     }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
                     Protocol.WAKE_INFO -> {
-                        val a = JSONObject(String(frame.payload, Charsets.UTF_8)).optJSONArray("macs")
+                        val o = JSONObject(String(frame.payload, Charsets.UTF_8))
+                        val a = o.optJSONArray("macs")
                         val macs = List(a?.length() ?: 0) { a!!.getString(it) }.filter { Wake.parseMac(it) != null }
-                        peerFingerprint?.let { fp -> if (macs.isNotEmpty()) Settings(context).setWakeMacs(fp, macs) }
+                        peerFingerprint?.let { fp ->
+                            val settings = Settings(context)
+                            if (macs.isNotEmpty()) settings.setWakeMacs(fp, macs)
+                            // Remember (or forget) the PC's relay for when nothing else reaches it.
+                            settings.setRelay(fp, o.optString("relay", ""))
+                        }
                     }
                     Protocol.PC_AUDIO_CONFIG -> {
                         val o = JSONObject(String(frame.payload, Charsets.UTF_8))

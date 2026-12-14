@@ -81,6 +81,48 @@ pub extern "system" fn Java_dev_androscreen_client_Punch_connect<'l>(
     }
 }
 
+/// Joins the relay and offers it as a port on 127.0.0.1, like `connect`.
+fn relay(url: &str, token: &str) -> anyhow::Result<u16> {
+    let ws = crate::relay::join(url, token)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    crate::relay::bridge(ws, s);
+                    return;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    });
+    Ok(port)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_androscreen_client_Punch_relay<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    url: JString<'l>,
+    token: JString<'l>,
+) -> jint {
+    let (Ok(url), Ok(token)) = (env.get_string(&url), env.get_string(&token)) else {
+        return -1;
+    };
+    let (url, token): (String, String) = (url.into(), token.into());
+    match relay(&url, &token) {
+        Ok(port) => port as jint,
+        Err(e) => {
+            *LAST_ERROR.lock().unwrap() = format!("{e:#}");
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_dev_androscreen_client_Punch_lastError<'l>(
     env: JNIEnv<'l>,

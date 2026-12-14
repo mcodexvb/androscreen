@@ -89,6 +89,16 @@ class Settings(context: Context) {
     fun setWakeMacs(fingerprint: String, macs: List<String>) =
         prefs.edit().putString("wake_$fingerprint", macs.take(4).joinToString(",")).apply()
 
+    /** A paired PC's cloud relay (https://…), or null. */
+    fun relay(fingerprint: String): String? = prefs.getString("relay_$fingerprint", null)
+
+    fun setRelay(fingerprint: String, url: String?) {
+        val e = prefs.edit()
+        if (url.isNullOrBlank() || !url.startsWith("https://")) e.remove("relay_$fingerprint")
+        else e.putString("relay_$fingerprint", url)
+        e.apply()
+    }
+
     /** Play the PC's sound on the tablet. */
     var pcSound: Boolean
         get() = prefs.getBoolean("pc_sound", false)

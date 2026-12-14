@@ -17,6 +17,7 @@ pub mod keys;
 pub mod packet;
 pub mod pc;
 pub mod record;
+pub mod relay;
 pub mod rendezvous;
 pub mod tablet;
 

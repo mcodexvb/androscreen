@@ -47,6 +47,10 @@ pub struct Settings {
     /// Let paired tablets connect from the internet (IPv6 and a router port
     /// opened with UPnP). New tablets still pair only on the local network.
     pub internet: bool,
+    /// Cloud relay address (https://…), the last resort for internet
+    /// connections. Empty: none.
+    #[serde(default)]
+    pub relay: String,
 }
 
 impl Default for Settings {
@@ -75,6 +79,7 @@ impl Default for Settings {
             pair_password: String::new(),
             encoder: "auto".into(),
             internet: false,
+            relay: String::new(),
         }
     }
 }
@@ -157,6 +162,9 @@ impl Settings {
         a.push(format!("--encoder={encoder}"));
         if self.internet && self.wifi {
             a.push("--internet".into());
+            if self.relay.trim().starts_with("https://") {
+                a.push(format!("--relay={}", self.relay.trim()));
+            }
         }
         if !self.pair_password.is_empty() {
             // One argument, so a password starting with "-" isn't read as a flag.

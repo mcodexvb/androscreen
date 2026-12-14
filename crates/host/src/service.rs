@@ -138,6 +138,7 @@ pub struct Service {
     discovery: Option<JoinHandle<()>>,
     internet: Option<JoinHandle<()>>,
     tunnel: Option<androscreen_punch::PcPunch>,
+    relay: Option<JoinHandle<()>>,
 }
 
 fn dual_stack_listener(port: u16) -> Result<TcpListener> {
@@ -191,6 +192,22 @@ impl Service {
             .then(|| crate::internet::spawn(port, control.clone()))
             .flatten();
         // Hole punching for tablets behind routers that let nothing in.
+        let relay = match (&args.relay, args.internet && !args.bind.is_loopback()) {
+            (Some(url), true) if url.starts_with("https://") => crate::relay::spawn(
+                url.clone(),
+                SocketAddr::new(
+                    if args.bind.is_unspecified() {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    } else {
+                        args.bind
+                    },
+                    port,
+                ),
+                control.clone(),
+                host.paired.clone(),
+            ),
+            _ => None,
+        };
         let tunnel = (args.internet && !args.bind.is_loopback())
             .then(|| {
                 crate::tunnel::spawn(
@@ -239,6 +256,7 @@ impl Service {
             discovery,
             internet,
             tunnel,
+            relay,
         })
     }
 
@@ -293,6 +311,9 @@ impl Service {
         // Closes the router port again.
         if let Some(i) = self.internet.take() {
             let _ = i.join();
+        }
+        if let Some(r) = self.relay.take() {
+            let _ = r.join();
         }
     }
 }

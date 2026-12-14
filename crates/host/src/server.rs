@@ -436,11 +436,17 @@ fn serve(
     };
     ctl.streaming.store(true, Ordering::SeqCst);
     // So the tablet can wake this PC later (Wake-on-LAN).
+    // And where the relay is, for when it can't reach this PC otherwise.
     let macs = crate::wake::macs();
-    if !macs.is_empty() {
+    let relay = if args.internet {
+        args.relay.clone().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !macs.is_empty() || !relay.is_empty() {
         write_message(
             &mut writer,
-            &Message::WakeInfo(androscreen_protocol::WakeInfo { macs }),
+            &Message::WakeInfo(androscreen_protocol::WakeInfo { macs, relay }),
         )?;
     }
     let can_switch = virtual_monitor.is_none() && args.source == crate::SourceKind::Screen;

@@ -243,7 +243,18 @@ object Session {
         }
         punching = true
         Thread {
-            val result = try { Result.success(Punch.open(token)) } catch (e: Exception) { Result.failure(e) }
+            val relay = t.fingerprint?.let { settings.relay(it) }
+            // With a relay to fall back on, don't wait as long for the punch.
+            var result = try { Result.success(Punch.open(token, if (relay != null) 20_000 else 45_000)) }
+                catch (e: Exception) { Result.failure(e) }
+            // Hole punching failed: the PC's cloud relay is the last resort.
+            if (result.isFailure && relay != null) {
+                Log.i(TAG, "hole punching failed (${result.exceptionOrNull()?.message}); trying the relay")
+                main.post { if (gen == generation) { message = "Reaching ${t.first} through the relay…"; ui?.onStateChanged() } }
+                val viaRelay = try { Result.success(Punch.openRelay(relay, token)) } catch (e: Exception) { Result.failure(e) }
+                result = if (viaRelay.isSuccess) viaRelay else Result.failure(
+                    SetupException("${result.exceptionOrNull()?.message}. ${viaRelay.exceptionOrNull()?.message}"))
+            }
             main.post {
                 punching = false
                 if (gen != generation || target !== t) return@post

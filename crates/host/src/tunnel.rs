@@ -64,6 +64,26 @@ pub fn spawn(target: SocketAddr, ctl: Arc<Control>, paired: Arc<PairedDevices>) 
 /// Connects the stream to our listener, registering the local end first so
 /// the listener sees where it really comes from.
 fn attach(a: Accepted, target: SocketAddr, ctl: &Control) -> anyhow::Result<()> {
+    let tcp = match connect_as(target, a.peer, ctl) {
+        Ok(t) => t,
+        Err(e) => {
+            a.conn.close();
+            return Err(e);
+        }
+    };
+    log::info!("tunnel {}: tablet at {} bridged in", a.conn.id(), a.peer);
+    bridge(a.conn, a.incoming, tcp, ())?;
+    Ok(())
+}
+
+/// A TCP connection to our own listener that the listener treats as coming
+/// from `peer` on the internet (see `Control::tunnels`): login with a
+/// device key only, never pairing.
+pub(crate) fn connect_as(
+    target: SocketAddr,
+    peer: SocketAddr,
+    ctl: &Control,
+) -> anyhow::Result<TcpStream> {
     use socket2::{Domain, Socket, Type};
     let s = Socket::new(Domain::for_address(target), Type::STREAM, None)?;
     s.bind(&SocketAddr::new(target.ip(), 0).into())?;
@@ -75,14 +95,10 @@ fn attach(a: Accepted, target: SocketAddr, ctl: &Control) -> anyhow::Result<()> 
         .local_addr()?
         .as_socket()
         .ok_or_else(|| anyhow::anyhow!("no local address"))?;
-    ctl.tunnels.lock().unwrap().insert(local, a.peer);
+    ctl.tunnels.lock().unwrap().insert(local, peer);
     if let Err(e) = s.connect_timeout(&target.into(), Duration::from_secs(3)) {
         ctl.tunnels.lock().unwrap().remove(&local);
-        a.conn.close();
         return Err(e.into());
     }
-    let tcp: TcpStream = s.into();
-    log::info!("tunnel {}: tablet at {} bridged in", a.conn.id(), a.peer);
-    bridge(a.conn, a.incoming, tcp, ())?;
-    Ok(())
+    Ok(s.into())
 }

@@ -649,6 +649,10 @@ pub struct AppContext {
 pub struct WakeInfo {
     /// "aa:bb:cc:dd:ee:ff", wired cards first.
     pub macs: Vec<String>,
+    /// The cloud relay this PC waits on (https://…), if any: the tablet's
+    /// last resort when it can't reach the PC otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay: String,
 }
 
 /// Format of the PC's sound sent to the tablet.
@@ -1080,6 +1084,7 @@ mod tests {
         roundtrip(Message::Privacy(true));
         roundtrip(Message::WakeInfo(WakeInfo {
             macs: vec!["00:1a:2b:3c:4d:5e".into()],
+            relay: "https://relay.example".into(),
         }));
         roundtrip(Message::PcAudio {
             pts_us: 21_333,

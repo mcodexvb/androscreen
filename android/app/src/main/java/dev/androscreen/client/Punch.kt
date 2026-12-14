@@ -18,6 +18,7 @@ object Punch {
     }
 
     @JvmStatic private external fun connect(token: String, timeoutMs: Int): Int
+    @JvmStatic private external fun relay(url: String, token: String): Int
     @JvmStatic private external fun lastError(): String
 
     /** Blocks (up to [timeoutMs]); returns the local port, or throws with the reason. */
@@ -25,6 +26,14 @@ object Punch {
         if (!loaded) throw SetupException("Connecting through the internet isn't available in this build.")
         val port = connect(token, timeoutMs)
         if (port <= 0) throw SetupException("Couldn't reach the PC through the internet: ${lastError()}")
+        return port
+    }
+
+    /** Joins the PC through its cloud relay; returns the local port, or throws with the reason. */
+    fun openRelay(url: String, token: String): Int {
+        if (!loaded) throw SetupException("Connecting through the internet isn't available in this build.")
+        val port = relay(url, token)
+        if (port <= 0) throw SetupException("Couldn't reach the PC through the relay: ${lastError()}")
         return port
     }
 }
