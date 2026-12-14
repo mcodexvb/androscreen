@@ -47,6 +47,12 @@ pub trait FrameSource {
         None
     }
 
+    /// Whether the PC is locked (Win+L), so there is no picture to send
+    /// until it is unlocked.
+    fn locked(&self) -> bool {
+        false
+    }
+
     /// The GPU device the pictures live on, when it can do video work
     /// (GPU conversion and a hardware encoder that reads textures).
     #[cfg(windows)]

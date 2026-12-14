@@ -1089,6 +1089,7 @@ fn stream_loop<W: Write>(
     let mut texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut gpu_failed = false;
+    let mut locked = false;
 
     while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
@@ -1283,6 +1284,22 @@ fn stream_loop<W: Write>(
                 None => false,
             }
         };
+        // Tell the tablet when the PC locks, so a frozen picture isn't a
+        // mystery; it comes back by itself after the unlock.
+        if source.locked() != locked {
+            locked = source.locked();
+            let text = if locked {
+                "The PC is locked. The picture comes back when you unlock it."
+            } else {
+                "The PC is unlocked."
+            };
+            write_message(writer, &Message::Notice(text.into()))?;
+            writer.flush()?;
+            if !locked {
+                encoder.force_keyframe();
+                last_sent = Instant::now() - IDLE_REFRESH;
+            }
+        }
         // The monitor may have moved or changed resolution.
         {
             let rect = source.desktop_rect();

@@ -139,6 +139,8 @@ pub struct DesktopDuplication {
     /// hardware encoder reading textures).
     video: bool,
     gpu: Option<Gpu>,
+    /// The input desktop is the lock screen (or another secure desktop).
+    locked: bool,
 }
 
 /// The picture kept on the GPU when the encoder reads textures.
@@ -234,6 +236,7 @@ impl DesktopDuplication {
             last_lost: None,
             video,
             gpu: None,
+            locked: false,
         })
     }
 
@@ -243,6 +246,24 @@ impl DesktopDuplication {
     /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
         const MAX_LOST_STREAK: u32 = 12;
+        // Locked (Win+L) or on another secure screen: a normal app can't
+        // capture that. Keep the session and wait for the unlock instead of
+        // giving up, so the picture comes back by itself.
+        if input_desktop_is_secure() {
+            if !self.locked {
+                log::info!("the PC is locked; waiting for it to be unlocked");
+                self.locked = true;
+            }
+            self.lost_streak = 0;
+            self.last_lost = None;
+            std::thread::sleep(Duration::from_millis(500));
+            return Ok(());
+        }
+        if self.locked {
+            log::info!("the PC is unlocked again");
+            self.locked = false;
+            attach_input_desktop();
+        }
         let quick = self
             .last_lost
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -709,6 +730,10 @@ impl FrameSource for DesktopDuplication {
             .map(|pixels| (pixels, self.width, self.height))
     }
 
+    fn locked(&self) -> bool {
+        self.locked
+    }
+
     fn d3d_device(&self) -> Option<ID3D11Device> {
         self.video.then(|| self.device.clone())
     }
@@ -775,6 +800,34 @@ impl FrameSource for DesktopDuplication {
             stride: self.width as usize * 4,
             dirty: Some(dirty),
         }))
+    }
+}
+
+/// Whether the desktop that gets input is the lock screen (or UAC's secure
+/// desktop): a normal process can't open it, or it isn't called "Default".
+fn input_desktop_is_secure() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_READOBJECTS, UOI_NAME,
+    };
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        else {
+            return true;
+        };
+        let mut name = [0u16; 64];
+        let ok = GetUserObjectInformationW(
+            HANDLE(desk.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            (name.len() * 2) as u32,
+            None,
+        )
+        .is_ok();
+        let _ = CloseDesktop(desk);
+        let name = String::from_utf16_lossy(&name);
+        ok && !name.trim_end_matches('\0').eq_ignore_ascii_case("Default")
     }
 }
 
