@@ -1116,6 +1116,16 @@ fn device_changed(source: &dyn capture::FrameSource, encoder: &H264Encoder) -> b
         && source.d3d_device().as_ref().map(|d| d.as_raw()) != encoder.device().map(|d| d.as_raw())
 }
 
+fn source_has_device(source: &dyn capture::FrameSource) -> bool {
+    #[cfg(windows)]
+    return source.d3d_device().is_some();
+    #[cfg(not(windows))]
+    {
+        let _ = source;
+        false
+    }
+}
+
 #[cfg(not(windows))]
 fn device_changed(_: &dyn capture::FrameSource, _: &H264Encoder) -> bool {
     false
@@ -1165,6 +1175,7 @@ fn stream_loop<W: Write>(
     let mut texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut gpu_failed = false;
+    let mut encoder_saw_device = source_has_device(source.as_ref());
     let mut locked = false;
     #[cfg(windows)]
     let mut unlock: Option<crate::unlock::client::Session> = None;
@@ -1374,7 +1385,13 @@ fn stream_loop<W: Write>(
         // The monitor changed resolution (or the capture moved to another
         // GPU device): re-fit the stream so the phone shows the new shape
         // instead of stretching the old one.
-        let new_device = device_changed(source.as_ref(), encoder);
+        // Also when the capture gained a GPU device the encoder could use
+        // (it started while the PC was locked, without one).
+        let gained_device = !gpu_failed
+            && !encoder_saw_device
+            && !encoder.takes_textures()
+            && source_has_device(source.as_ref());
+        let new_device = device_changed(source.as_ref(), encoder) || gained_device;
         if source.size() != source_size || refit || new_device {
             refit = false;
             source_size = source.size();
@@ -1399,6 +1416,7 @@ fn stream_loop<W: Write>(
                     adapt.kbps(),
                     !gpu_failed,
                 )?;
+                encoder_saw_device = source_has_device(source.as_ref());
                 if (nw, nh) != (w, h) {
                     (w, h) = (nw, nh);
                     yuv = vec![0u8; (w * h * 3 / 2) as usize];

@@ -90,7 +90,93 @@ fn open_screen(display: usize, device: Option<&str>) -> Result<Box<dyn FrameSour
         Some(d) => dxgi::Target::Device(d.to_string()),
         None => dxgi::Target::Index(display),
     };
-    Ok(Box::new(dxgi::DesktopDuplication::new(target)?))
+    match dxgi::DesktopDuplication::new(target.clone()) {
+        Ok(d) => Ok(Box::new(d)),
+        // Connected while the PC is locked: nothing can be captured until
+        // the unlock, so wait for it (and offer unlocking from the tablet)
+        // instead of failing the connection.
+        Err(e) if dxgi::input_desktop_is_secure() => {
+            log::info!("the PC is locked; the picture starts after the unlock ({e:#})");
+            Ok(Box::new(WhenUnlocked {
+                target,
+                inner: None,
+            }))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A screen that couldn't be opened because the PC is locked; opens it once
+/// the PC is unlocked and then behaves exactly like it.
+#[cfg(windows)]
+struct WhenUnlocked {
+    target: dxgi::Target,
+    inner: Option<dxgi::DesktopDuplication>,
+}
+
+#[cfg(windows)]
+impl WhenUnlocked {
+    fn ready(&mut self, timeout: Duration) -> Option<&mut dxgi::DesktopDuplication> {
+        if self.inner.is_none() {
+            if dxgi::input_desktop_is_secure() {
+                std::thread::sleep(timeout.min(Duration::from_millis(500)));
+                return None;
+            }
+            match dxgi::DesktopDuplication::new(self.target.clone()) {
+                Ok(d) => {
+                    log::info!("the PC is unlocked; starting the picture");
+                    self.inner = Some(d);
+                }
+                Err(e) => {
+                    log::debug!("capture not ready yet: {e:#}");
+                    std::thread::sleep(timeout.min(Duration::from_millis(500)));
+                    return None;
+                }
+            }
+        }
+        self.inner.as_mut()
+    }
+}
+
+#[cfg(windows)]
+impl FrameSource for WhenUnlocked {
+    fn size(&self) -> (u32, u32) {
+        self.inner.as_ref().map_or((1920, 1080), |d| d.size())
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<BgraFrame<'_>>> {
+        match self.ready(timeout) {
+            Some(d) => d.next_frame(timeout),
+            None => Ok(None),
+        }
+    }
+
+    fn desktop_rect(&self) -> Option<Rect> {
+        self.inner.as_ref().and_then(|d| d.desktop_rect())
+    }
+
+    fn snapshot(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.inner.as_ref().and_then(|d| d.snapshot())
+    }
+
+    fn locked(&self) -> bool {
+        self.inner.as_ref().is_none_or(|d| d.locked())
+    }
+
+    fn d3d_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        self.inner.as_ref().and_then(|d| d.d3d_device())
+    }
+
+    fn next_texture(
+        &mut self,
+        timeout: Duration,
+        dst: (u32, u32),
+    ) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
+        match self.ready(timeout) {
+            Some(d) => d.next_texture(timeout, dst),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Set in the lock-screen helper, which runs on the secure desktop on
