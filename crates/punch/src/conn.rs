@@ -17,7 +17,11 @@ use std::time::{Duration, Instant};
 use crate::packet::{Kind, Packet, MAX_PAYLOAD};
 
 const INITIAL_CWND: f64 = 16.0;
-const MAX_CWND: f64 = 2048.0;
+/// At most this many packets in flight (~590 KB): more only queues up
+/// in slow uplinks and turns into delay.
+const MAX_CWND: f64 = 512.0;
+/// Delay above the lowest round trip that counts as a queue building up.
+const QUEUE_DELAY: f64 = 0.08;
 const MIN_RTO: Duration = Duration::from_millis(80);
 const MAX_RTO: Duration = Duration::from_secs(3);
 const MAX_RETRIES: u32 = 12;
@@ -42,6 +46,11 @@ struct State {
     cwnd: f64,
     ssthresh: f64,
     srtt: Option<f64>,
+    /// Lowest round trip seen: the path without queues.
+    min_rtt: Option<f64>,
+    last_cut: Instant,
+    /// A queue is building: hold the window instead of growing it.
+    delayed: bool,
     rttvar: f64,
     rto: Duration,
     last_ack: u32,
@@ -96,6 +105,9 @@ impl Conn {
                 cwnd: INITIAL_CWND,
                 ssthresh: MAX_CWND,
                 srtt: None,
+                min_rtt: None,
+                last_cut: now,
+                delayed: false,
                 rttvar: 0.0,
                 rto: Duration::from_millis(300),
                 last_ack: 0,
@@ -339,9 +351,25 @@ impl Inner {
             }
             let rto = st.srtt.unwrap() + 4.0 * st.rttvar;
             st.rto = Duration::from_secs_f64(rto).clamp(MIN_RTO, MAX_RTO);
+            // Delay-based control: when the round trip climbs well above
+            // the path's own, packets are queuing in a slow link (a mobile
+            // uplink). Back off at once, at most once per round trip, so
+            // the video side sees a slow network and lowers its quality
+            // instead of the picture falling seconds behind.
+            let min = st.min_rtt.map_or(r, |m| m.min(r));
+            st.min_rtt = Some(min);
+            st.delayed = r > min * 1.5 + QUEUE_DELAY;
+            if st.delayed && now.duration_since(st.last_cut).as_secs_f64() > st.srtt.unwrap() {
+                st.cwnd = (st.cwnd * 0.7).max(4.0);
+                st.ssthresh = st.cwnd;
+                st.last_cut = now;
+            }
         }
         if newly > 0 {
             for _ in 0..newly {
+                if st.delayed {
+                    break;
+                }
                 st.cwnd = if st.cwnd < st.ssthresh {
                     st.cwnd + 1.0
                 } else {

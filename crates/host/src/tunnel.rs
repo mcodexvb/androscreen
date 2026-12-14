@@ -67,6 +67,10 @@ fn attach(a: Accepted, target: SocketAddr, ctl: &Control) -> anyhow::Result<()> 
     use socket2::{Domain, Socket, Type};
     let s = Socket::new(Domain::for_address(target), Type::STREAM, None)?;
     s.bind(&SocketAddr::new(target.ip(), 0).into())?;
+    // A small buffer on our side of the bridge: when the tunnel is slow the
+    // host's sends block within a fraction of a second, and its adaptive
+    // quality lowers the bitrate, instead of seconds of video queuing here.
+    let _ = s.set_recv_buffer_size(64 * 1024);
     let local = s
         .local_addr()?
         .as_socket()
