@@ -47,9 +47,13 @@ jobs:
       - run: cargo clippy -p androscreen-desktop --all-targets -- -D warnings
       - run: cargo test -p androscreen-desktop
       - name: Build the virtual camera and the unlock service
+        shell: bash
         run: |
           cargo build --release -p androscreen-vcam
           cargo build --release -p androscreen-host --bin androscreen
+          # Its own name: Tauri's AndroScreen.exe lands on the same path
+          # (Windows file names ignore case) and would overwrite it.
+          cp target/release/androscreen.exe target/release/androscreen-unlock.exe
       - name: Build installer
         working-directory: crates/desktop
         run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.camera.conf.json
