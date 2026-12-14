@@ -287,6 +287,13 @@ enum Incoming {
     SelectDisplay(usize),
     /// Tell the phone something (a file arrived, a screenshot was saved).
     Notice(String),
+    /// The tablet's user tapped Unlock.
+    UnlockRequest,
+    /// The tablet's signature over the unlock challenge.
+    UnlockProof(Vec<u8>),
+    /// From the unlock service.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Unlock(crate::unlock::Event),
 }
 
 fn serve(
@@ -432,12 +439,14 @@ fn serve(
     let touches = input::spawn(touch_area.clone(), true);
     let clipboard: share::SharedClipboard = Some(Arc::new(share::ClipboardSync::new()));
     let notices = tx.clone();
+    let unlock_sink: UnlockSink = Arc::new(Mutex::new(None));
     let reader_thread = {
         let closed = closed.clone();
         let clipboard = clipboard.clone();
         let perms = ctl.perms.clone();
+        let unlock_sink = unlock_sink.clone();
         std::thread::spawn(move || {
-            read_loop(reader, tx, touches, clipboard, perms);
+            read_loop(reader, tx, touches, clipboard, perms, unlock_sink);
             closed.store(true, Ordering::SeqCst);
         })
     };
@@ -471,12 +480,22 @@ fn serve(
             }
         }
     }
+    // The key this tablet proves itself with; it also signs unlocks.
+    let device_key = hello
+        .token
+        .as_deref()
+        .and_then(|t| host.paired.find(t))
+        .and_then(|d| d.device_key)
+        .or_else(|| hello.device_key.clone())
+        .filter(|k| !k.is_empty());
     let mut extras = Extras {
         can_switch,
         display: args.display,
         notices,
         clipboard,
         files: share::FileSender::default(),
+        device_key,
+        unlock_sink,
     };
 
     let result = stream_loop(
@@ -777,6 +796,9 @@ struct Extras {
     notices: mpsc::Sender<Incoming>,
     clipboard: share::SharedClipboard,
     files: share::FileSender,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    device_key: Option<String>,
+    unlock_sink: UnlockSink,
 }
 
 fn read_loop(
@@ -785,6 +807,7 @@ fn read_loop(
     touches: mpsc::Sender<input::InputEvent>,
     clipboard: share::SharedClipboard,
     perms: Arc<crate::service::Permissions>,
+    unlock_sink: UnlockSink,
 ) {
     let mut files = share::FileReceiver::new(share::download_dir());
     // Started on first use; the tablet only sends camera or microphone data
@@ -824,8 +847,28 @@ fn read_loop(
             privacy = None;
             log::info!("privacy mode off: the tablet may no longer control this PC");
         }
+        // On the lock screen, pointer and keys go to the unlock helper.
+        if matches!(
+            msg,
+            Message::Touch(_)
+                | Message::Mouse(_)
+                | Message::Text(_)
+                | Message::Key(_)
+                | Message::KeyCombo(_)
+        ) {
+            if let Some(send) = unlock_sink.lock().unwrap().as_ref() {
+                if perms.control() {
+                    if let Ok((t, p)) = msg.type_and_payload() {
+                        send(t, &p);
+                    }
+                }
+                continue;
+            }
+        }
         let event = match msg {
             Message::Ping(t) => Incoming::Ping(t),
+            Message::UnlockRequest => Incoming::UnlockRequest,
+            Message::UnlockProof(sig) => Incoming::UnlockProof(sig),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
             Message::VideoPause(p) => Incoming::Pause(p),
             Message::Touch(t) => {
@@ -1010,6 +1053,39 @@ fn read_loop(
     }
 }
 
+/// Sends one H.264 access unit to the tablet; returns the picture's size.
+fn send_au<W: Write>(writer: &mut W, au: &[u8], start: Instant) -> Result<usize> {
+    let pts_us = start.elapsed().as_micros() as u64;
+    let (params, frame, idr) = split_parameter_sets(au);
+    if !params.is_empty() {
+        write_message(
+            writer,
+            &Message::Video(VideoPacket {
+                flags: VideoPacket::FLAG_CONFIG,
+                pts_us,
+                data: params,
+            }),
+        )?;
+    }
+    let len = frame.len();
+    let flags = if idr { VideoPacket::FLAG_KEYFRAME } else { 0 };
+    write_message(
+        writer,
+        &Message::Video(VideoPacket {
+            flags,
+            pts_us,
+            data: frame,
+        }),
+    )?;
+    writer.flush()?;
+    Ok(len)
+}
+
+/// Where tablet pointer and keyboard input goes instead of this desktop
+/// while the lock screen is shown (unlock from the tablet): gets the
+/// protocol type and payload, false if that failed.
+type UnlockSink = Arc<Mutex<Option<Box<dyn Fn(u8, &[u8]) -> bool + Send>>>>;
+
 /// A new encoder for `size`. When `gpu` and the source keeps its pictures
 /// on a GPU that can do video, frames stay on the GPU (converted there and
 /// read by the hardware encoder); otherwise they go through the CPU.
@@ -1090,6 +1166,9 @@ fn stream_loop<W: Write>(
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut gpu_failed = false;
     let mut locked = false;
+    #[cfg(windows)]
+    let mut unlock: Option<crate::unlock::client::Session> = None;
+    let mut unlock_active = false;
 
     while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
@@ -1157,6 +1236,115 @@ fn stream_loop<W: Write>(
                     }
                 }
                 Incoming::SelectDisplay(_) => {}
+                Incoming::UnlockRequest => {
+                    answered = true;
+                    #[cfg(windows)]
+                    let problem = if !source.locked() {
+                        Some("The PC isn't locked.".to_string())
+                    } else if unlock.is_some() {
+                        None
+                    } else if extras.device_key.is_none() {
+                        Some("Pair this tablet again to unlock the PC from it.".into())
+                    } else if !ctl.perms.control() {
+                        Some("This tablet may only view, so it can't unlock the PC.".into())
+                    } else {
+                        let events = extras.notices.clone();
+                        match crate::unlock::client::Session::start(phone, move |ev| {
+                            events.send(Incoming::Unlock(ev)).is_ok()
+                        }) {
+                            Ok(s) => {
+                                unlock = Some(s);
+                                None
+                            }
+                            Err(e) => Some(format!(
+                                "Unlocking from the tablet isn't set up on this PC ({e:#}). \
+                                 Set it up in AndroScreen's settings on the PC."
+                            )),
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let problem = Some("This PC can't be unlocked from the tablet.".to_string());
+                    if let Some(text) = problem {
+                        write_message(writer, &Message::Notice(text))?;
+                    }
+                }
+                Incoming::UnlockProof(sig) => {
+                    #[cfg(windows)]
+                    if let (Some(s), Some(key)) = (&unlock, &extras.device_key) {
+                        if let Err(e) = s.prove(key, &sig) {
+                            log::info!("unlock: {e:#}");
+                        }
+                    }
+                    let _ = sig;
+                }
+                Incoming::Unlock(ev) => {
+                    answered = true;
+                    match ev {
+                        crate::unlock::Event::Challenge(c) => {
+                            write_message(writer, &Message::UnlockChallenge(c))?;
+                        }
+                        crate::unlock::Event::Config(uw, uh) => {
+                            log::info!("showing the lock screen on the tablet ({uw}x{uh})");
+                            unlock_active = true;
+                            #[cfg(windows)]
+                            if let Some(s) = &unlock {
+                                let input = s.input();
+                                *extras.unlock_sink.lock().unwrap() =
+                                    Some(Box::new(move |t, p| input.send(t, p).is_ok()));
+                            }
+                            write_message(
+                                writer,
+                                &Message::StreamConfig(StreamConfig {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    codec: "h264".into(),
+                                    width: uw,
+                                    height: uh,
+                                }),
+                            )?;
+                        }
+                        crate::unlock::Event::Video(au) => {
+                            if unlock_active && !paused {
+                                send_au(writer, &au, start)?;
+                            }
+                        }
+                        crate::unlock::Event::Ended(reason) => {
+                            #[cfg(windows)]
+                            {
+                                unlock = None;
+                            }
+                            *extras.unlock_sink.lock().unwrap() = None;
+                            if unlock_active {
+                                unlock_active = false;
+                                log::info!("lock screen closed");
+                                write_message(
+                                    writer,
+                                    &Message::StreamConfig(StreamConfig {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        codec: "h264".into(),
+                                        width: w,
+                                        height: h,
+                                    }),
+                                )?;
+                                encoder.force_keyframe();
+                                last_sent = Instant::now() - IDLE_REFRESH;
+                            }
+                            if !reason.is_empty() {
+                                write_message(writer, &Message::Notice(reason))?;
+                            }
+                            // Still locked (refused, or the tablet gave up):
+                            // offer Unlock again.
+                            if source.locked() {
+                                write_message(
+                                    writer,
+                                    &Message::PcLocked {
+                                        locked: true,
+                                        can_unlock: true,
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                }
                 Incoming::Pause(p) => {
                     if p != paused {
                         log::info!(
@@ -1234,6 +1422,12 @@ fn stream_loop<W: Write>(
             }
         }
 
+        // The lock screen is on the tablet: its pictures come from the
+        // unlock helper (above), not from this desktop.
+        if unlock_active {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
         let grab_started = Instant::now();
         let fresh = if encoder.takes_textures() {
             #[cfg(windows)]
@@ -1288,10 +1482,18 @@ fn stream_loop<W: Write>(
         // mystery; it comes back by itself after the unlock.
         if source.locked() != locked {
             locked = source.locked();
-            let text = if locked {
-                "The PC is locked. The picture comes back when you unlock it."
-            } else {
-                "The PC is unlocked."
+            #[cfg(windows)]
+            let can_unlock = locked
+                && extras.device_key.is_some()
+                && ctl.perms.control()
+                && crate::unlock::client::available();
+            #[cfg(not(windows))]
+            let can_unlock = false;
+            write_message(writer, &Message::PcLocked { locked, can_unlock })?;
+            let text = match (locked, can_unlock) {
+                (true, true) => "The PC is locked. Tap Unlock to see the lock screen here.",
+                (true, false) => "The PC is locked. The picture comes back when you unlock it.",
+                (false, _) => "The PC is unlocked.",
             };
             write_message(writer, &Message::Notice(text.into()))?;
             writer.flush()?;
@@ -1341,29 +1543,7 @@ fn stream_loop<W: Write>(
             encode_time += encode_started.elapsed();
             if !au.is_empty() {
                 let send_started = Instant::now();
-                let pts_us = start.elapsed().as_micros() as u64;
-                let (params, frame, idr) = split_parameter_sets(&au);
-                if !params.is_empty() {
-                    write_message(
-                        writer,
-                        &Message::Video(VideoPacket {
-                            flags: VideoPacket::FLAG_CONFIG,
-                            pts_us,
-                            data: params,
-                        }),
-                    )?;
-                }
-                sent_bytes += frame.len() as u64;
-                let flags = if idr { VideoPacket::FLAG_KEYFRAME } else { 0 };
-                write_message(
-                    writer,
-                    &Message::Video(VideoPacket {
-                        flags,
-                        pts_us,
-                        data: frame,
-                    }),
-                )?;
-                writer.flush()?;
+                sent_bytes += send_au(writer, &au, start)? as u64;
                 adapt.sent(send_started.elapsed());
                 sent_frames += 1;
                 last_sent = Instant::now();

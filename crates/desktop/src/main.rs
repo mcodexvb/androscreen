@@ -90,6 +90,8 @@ struct Snapshot {
     qr_svg: String,
     /// The virtual camera is installed.
     camera_ready: bool,
+    /// The "unlock from the tablet" service is installed and running.
+    unlock_ready: bool,
 }
 
 fn changed(app: &AppHandle) {
@@ -323,6 +325,7 @@ async fn get_state(app: AppHandle, state: State<'_, App>) -> Result<Snapshot, St
         log: logger::recent(),
         qr_svg,
         camera_ready: camera::is_set_up(),
+        unlock_ready: unlock::is_set_up(),
     })
 }
 
@@ -447,6 +450,31 @@ async fn setup_camera(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 async fn remove_camera() -> Result<String, String> {
     camera::remove()
+}
+
+/// Installs the service that lets paired tablets unlock this PC's lock
+/// screen, allowing the tablets paired now. Asks for admin rights.
+#[tauri::command]
+async fn setup_unlock(app: AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let state = app.state::<App>();
+    let keys: Vec<String> = state
+        .paired
+        .list()
+        .into_iter()
+        .filter_map(|d| d.device_key)
+        .collect();
+    let exe = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join(unlock::EXE);
+    unlock::setup(&exe, &keys)
+}
+
+#[tauri::command]
+async fn remove_unlock() -> Result<String, String> {
+    unlock::remove()
 }
 
 /// Runs a batch script with admin rights (one Windows prompt) and returns its
@@ -649,6 +677,132 @@ mod camera {
     }
 }
 
+#[cfg(windows)]
+mod unlock {
+    use std::path::{Path, PathBuf};
+
+    pub const EXE: &str = "androscreen-unlock.exe";
+    const SERVICE: &str = androscreen_host::unlock::SERVICE_NAME;
+
+    fn installed() -> PathBuf {
+        let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
+        PathBuf::from(pf).join("AndroScreen").join(EXE)
+    }
+
+    pub fn is_set_up() -> bool {
+        androscreen_host::unlock::service::running()
+    }
+
+    pub fn setup(src: &Path, keys: &[String]) -> Result<String, String> {
+        if !src.exists() {
+            return Err(
+                "The unlock part is missing from this install. Reinstall AndroScreen.".into(),
+            );
+        }
+        if keys.is_empty() {
+            return Err(
+                "Pair a tablet first (with this app version), then set up unlocking.".into(),
+            );
+        }
+        // Keys are hex, so they are safe inside the script.
+        if keys
+            .iter()
+            .any(|k| !k.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err("A paired tablet has an unexpected key; pair it again.".into());
+        }
+        let list = serde_json::to_string(&androscreen_host::unlock::AllowedKeys {
+            keys: keys.to_vec(),
+        })
+        .map_err(|e| e.to_string())?;
+        let src = src.display().to_string();
+        let dst = installed().display().to_string();
+        let keys_file = androscreen_host::unlock::service::keys_path();
+        let data = keys_file.parent().unwrap().display().to_string();
+        let keys_file = keys_file.display().to_string();
+        for p in [&src, &dst, &data] {
+            super::elevated::safe_path(p)?;
+        }
+        let dir = installed().parent().unwrap().display().to_string();
+        // The program goes into Program Files and the key list into a
+        // ProgramData folder only administrators and SYSTEM can change:
+        // the service runs as SYSTEM, so nothing this user can write may
+        // decide what it runs or whom it lets in.
+        let script = format!(
+            "@echo off\r\n\
+             sc stop {SERVICE} >nul 2>&1\r\n\
+             ping -n 3 127.0.0.1 >nul\r\n\
+             if not exist \"{dir}\" mkdir \"{dir}\" || exit /b 2\r\n\
+             copy /y \"{src}\" \"{dst}\" >nul || exit /b 3\r\n\
+             if not exist \"{data}\" mkdir \"{data}\" || exit /b 2\r\n\
+             icacls \"{data}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX >nul || exit /b 5\r\n\
+             >\"{keys_file}\" echo {list}\r\n\
+             sc query {SERVICE} >nul 2>&1\r\n\
+             if errorlevel 1 (\r\n\
+               sc create {SERVICE} binPath= \"\\\"{dst}\\\" --unlock-service\" start= auto obj= LocalSystem DisplayName= \"AndroScreen unlock from tablet\" >nul || exit /b 4\r\n\
+             ) else (\r\n\
+               sc config {SERVICE} binPath= \"\\\"{dst}\\\" --unlock-service\" start= auto obj= LocalSystem >nul || exit /b 4\r\n\
+             )\r\n\
+             sc description {SERVICE} \"Lets your paired AndroScreen tablets show and unlock this PC's lock screen.\" >nul\r\n\
+             sc start {SERVICE} >nul || exit /b 6\r\n\
+             exit /b 0\r\n"
+        );
+        match super::elevated::run("unlock", &script)? {
+            Some(0) => {
+                log::info!("unlock: service set up for {} tablet(s)", keys.len());
+                Ok(format!(
+                    "Done. {} paired tablet(s) can now unlock this PC: lock it, then tap Unlock on the tablet.",
+                    keys.len()
+                ))
+            }
+            Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
+            Some(3) => Err("Could not copy the unlock service into Program Files.".into()),
+            Some(4) => Err("Windows refused to create the unlock service.".into()),
+            Some(6) => Err("The unlock service was installed but did not start.".into()),
+            other => Err(format!("Could not set up unlocking (code {other:?}).")),
+        }
+    }
+
+    pub fn remove() -> Result<String, String> {
+        let dst = installed().display().to_string();
+        let keys_file = androscreen_host::unlock::service::keys_path()
+            .display()
+            .to_string();
+        super::elevated::safe_path(&dst)?;
+        super::elevated::safe_path(&keys_file)?;
+        let script = format!(
+            "@echo off\r\n\
+             sc stop {SERVICE} >nul 2>&1\r\n\
+             ping -n 3 127.0.0.1 >nul\r\n\
+             sc delete {SERVICE} >nul 2>&1\r\n\
+             del /f /q \"{keys_file}\" >nul 2>&1\r\n\
+             del /f /q \"{dst}\" >nul 2>&1\r\n\
+             exit /b 0\r\n"
+        );
+        match super::elevated::run("unlock", &script)? {
+            Some(0) => Ok("Unlocking from the tablet is turned off.".into()),
+            Some(1223) => Err("Not changed: the Windows prompt was declined.".into()),
+            other => Err(format!(
+                "Could not remove the unlock service (code {other:?})."
+            )),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod unlock {
+    pub const EXE: &str = "androscreen-unlock.exe";
+    pub fn is_set_up() -> bool {
+        false
+    }
+    pub fn setup(_: &std::path::Path, _: &[String]) -> Result<String, String> {
+        Err("Unlocking from the tablet is only available on Windows.".into())
+    }
+    pub fn remove() -> Result<String, String> {
+        Ok("Nothing to do on this system.".into())
+    }
+}
+
 #[cfg(not(windows))]
 mod camera {
     pub const DLL: &str = "androscreen_vcam.dll";
@@ -779,6 +933,8 @@ fn main() {
             allow_all_networks,
             setup_camera,
             remove_camera,
+            setup_unlock,
+            remove_unlock,
             pick_and_send_files
         ])
         .setup(move |app| {

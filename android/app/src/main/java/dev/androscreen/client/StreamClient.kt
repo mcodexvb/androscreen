@@ -57,6 +57,17 @@ class StreamClient(
         fun onAppContext(context: AppTools.Context) {}
         /** A file finished sending (or failed, with [error]). */
         fun onFileSent(name: String, error: String?) {}
+        /** The PC was locked or unlocked; [canUnlock] if it can be unlocked from here. */
+        fun onPcLocked(locked: Boolean, canUnlock: Boolean) {}
+    }
+
+    /** When the user last tapped Unlock; challenges are only signed shortly after. */
+    @Volatile private var unlockAskedAt = 0L
+
+    /** Ask the PC to show its lock screen here so the user can unlock it. */
+    fun requestUnlock() {
+        unlockAskedAt = android.os.SystemClock.elapsedRealtime()
+        send(Protocol.UNLOCK_REQUEST, ByteArray(0))
     }
 
     private val incoming = IncomingFiles(context)
@@ -342,6 +353,21 @@ class StreamClient(
                         listener.onDisplays(List(arr.length()) { arr.getString(it) }, o.optInt("current", 0))
                     }
                     Protocol.NOTICE -> listener.onNotice(String(frame.payload, Charsets.UTF_8))
+                    Protocol.PC_LOCKED -> {
+                        val b = frame.payload.firstOrNull()?.toInt() ?: 0
+                        listener.onPcLocked(b and 1 != 0, b and 2 != 0)
+                    }
+                    Protocol.UNLOCK_CHALLENGE -> {
+                        // Only sign right after the user asked: nothing on the PC
+                        // can make this tablet unlock it by itself.
+                        val asked = android.os.SystemClock.elapsedRealtime() - unlockAskedAt
+                        if (frame.payload.size == 32 && unlockAskedAt > 0 && asked < 60_000) {
+                            unlockAskedAt = 0
+                            DeviceKey.sign(DeviceKey.unlockMessage(frame.payload))?.let {
+                                send(Protocol.UNLOCK_PROOF, it)
+                            }
+                        }
+                    }
                     Protocol.WAKE_INFO -> {
                         val o = JSONObject(String(frame.payload, Charsets.UTF_8))
                         val a = o.optJSONArray("macs")

@@ -109,6 +109,8 @@ pub enum Target {
     Index(usize),
     /// GDI device name such as `\\.\DISPLAY3` (used for the virtual monitor).
     Device(String),
+    /// The main monitor (where Windows shows the lock screen).
+    Primary,
 }
 
 pub struct DesktopDuplication {
@@ -171,6 +173,13 @@ impl DesktopDuplication {
                     String::from_utf16_lossy(&o.desc.DeviceName).trim_end_matches('\0') == name
                 })
                 .ok_or_else(|| anyhow!("monitor {name} not found"))?,
+            Target::Primary => outputs
+                .into_iter()
+                .find(|o| {
+                    let r = o.desc.DesktopCoordinates;
+                    r.left == 0 && r.top == 0
+                })
+                .ok_or_else(|| anyhow!("no main monitor"))?,
         };
         log::info!("capturing {}", describe(&info.desc));
 
@@ -249,7 +258,9 @@ impl DesktopDuplication {
         // Locked (Win+L) or on another secure screen: a normal app can't
         // capture that. Keep the session and wait for the unlock instead of
         // giving up, so the picture comes back by itself.
-        if input_desktop_is_secure() {
+        if input_desktop_is_secure()
+            && !super::ON_SECURE_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
+        {
             if !self.locked {
                 log::info!("the PC is locked; waiting for it to be unlocked");
                 self.locked = true;
@@ -805,7 +816,7 @@ impl FrameSource for DesktopDuplication {
 
 /// Whether the desktop that gets input is the lock screen (or UAC's secure
 /// desktop): a normal process can't open it, or it isn't called "Default".
-fn input_desktop_is_secure() -> bool {
+pub fn input_desktop_is_secure() -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,

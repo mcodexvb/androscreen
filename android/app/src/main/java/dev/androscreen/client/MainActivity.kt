@@ -58,6 +58,7 @@ class MainActivity : Activity(), Session.Ui {
     private lateinit var stats: TextView
     private lateinit var banner: LinearLayout
     private lateinit var bannerText: TextView
+    private lateinit var unlockBar: LinearLayout
     private lateinit var menu: QuickMenu
     private lateinit var drawLayer: DrawingLayer
     private lateinit var drawBar: LinearLayout
@@ -280,6 +281,27 @@ class MainActivity : Activity(), Session.Ui {
         banner.addView(button("Cancel") { Session.disconnect() }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginStart = px(12f) })
         root.addView(banner, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(16f) })
+
+        // The PC is locked: show its lock screen here and type the PIN.
+        unlockBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.argb(230, 31, 41, 55), 14f)
+            setPadding(px(16f), px(8f), px(8f), px(8f))
+            visibility = View.GONE
+        }
+        unlockBar.addView(label("The PC is locked", 14f, Color.WHITE))
+        unlockBar.addView(button("Unlock") {
+            Session.client?.requestUnlock()
+            // Out of the way while the lock screen shows; the PC offers it
+            // again if this unlock attempt ends with the PC still locked.
+            Session.canUnlock = false
+            refresh()
+            if (!keyboard.isShowing) keyboard.toggle()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginStart = px(12f) })
+        root.addView(unlockBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(16f) })
     }
@@ -843,6 +865,8 @@ class MainActivity : Activity(), Session.Ui {
         if ((!live || inPip) && writePanel.visibility == View.VISIBLE) toggleWrite()
         stats.visibility = if (live && !inPip && settings.showStats) View.VISIBLE else View.GONE
         banner.visibility = if (s == Session.State.RECONNECTING && !inPip) View.VISIBLE else View.GONE
+        unlockBar.visibility = if (live && !inPip && s == Session.State.STREAMING &&
+            Session.pcLocked && Session.canUnlock) View.VISIBLE else View.GONE
         bannerText.text = "${Session.message}. Reconnecting" +
             (if (Session.retryIn > 0) " in ${Session.retryIn} s…" else "…")
         status.text = when (s) {

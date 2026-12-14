@@ -127,6 +127,12 @@
         <p class="hint">The camera needs a one-time setup with an admin prompt. The microphone needs the free <b>VB-CABLE</b> driver from vb-audio.com.</p>
       </div>
       <div class="card">
+        <h3>Unlock from the tablet</h3>
+        <p class="hint">When this PC is locked (Win+L), a paired tablet can show the lock screen and you type your PIN or password there. A small Windows service does this, like AnyDesk's. Only tablets paired now are allowed, and only after you tap Unlock on the tablet.</p>
+        <div class="inline"><button id="unlock-setup">Set up unlocking</button> <button id="unlock-remove" class="hidden">Turn off</button> <span class="hint" id="unlock-result"></span></div>
+        <p class="hint">Needs one admin prompt. Set it up again after pairing another tablet.</p>
+      </div>
+      <div class="card">
         <h3>Files</h3>
         <p class="hint">Files from the tablet are saved in Downloads\AndroScreen, screenshots in Pictures\AndroScreen. To send files to the tablet, drop them on this window or:</p>
         <div class="inline"><button id="send-files">Send files…</button> <span class="hint" id="send-result"></span></div>

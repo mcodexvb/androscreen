@@ -14,8 +14,8 @@ android {
         applicationId = "dev.androscreen.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.3.20"
+        versionCode = 25
+        versionName = "0.3.24"
     }
 
     signingConfigs {

@@ -128,6 +128,16 @@ pub mod msg_type {
     pub const PRIVACY: u8 = 0x89;
     /// Host -> client, JSON [`super::WakeInfo`]: how to wake this PC later.
     pub const WAKE_INFO: u8 = 0x8A;
+    /// Host -> client, 1 byte: bit 0 = the PC is locked (Win+L), bit 1 =
+    /// it can be unlocked from the tablet (the unlock service is set up).
+    pub const PC_LOCKED: u8 = 0x90;
+    /// Client -> host, empty: the user tapped "Unlock" on the tablet.
+    pub const UNLOCK_REQUEST: u8 = 0x91;
+    /// Host -> client, 32 bytes from the PC's unlock service: sign
+    /// `pairing::unlock_message` with the device key.
+    pub const UNLOCK_CHALLENGE: u8 = 0x92;
+    /// Client -> host: ECDSA P-256 SHA-256 signature (DER) over that message.
+    pub const UNLOCK_PROOF: u8 = 0x93;
     /// Host -> client, UTF-8 reason, sent just before the host ends the session.
     pub const ERROR: u8 = 0x60;
 }
@@ -755,6 +765,13 @@ pub enum Message {
     },
     Privacy(bool),
     WakeInfo(WakeInfo),
+    PcLocked {
+        locked: bool,
+        can_unlock: bool,
+    },
+    UnlockRequest,
+    UnlockChallenge([u8; 32]),
+    UnlockProof(Vec<u8>),
     Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
@@ -827,6 +844,12 @@ impl Message {
             }
             Message::Privacy(on) => (PRIVACY, vec![*on as u8]),
             Message::WakeInfo(w) => (WAKE_INFO, serde_json::to_vec(w).map_err(io::Error::other)?),
+            Message::PcLocked { locked, can_unlock } => {
+                (PC_LOCKED, vec![*locked as u8 | (*can_unlock as u8) << 1])
+            }
+            Message::UnlockRequest => (UNLOCK_REQUEST, Vec::new()),
+            Message::UnlockChallenge(c) => (UNLOCK_CHALLENGE, c.to_vec()),
+            Message::UnlockProof(sig) => (UNLOCK_PROOF, sig.clone()),
             Message::Screenshot => (SCREENSHOT, Vec::new()),
             Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
             Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
@@ -925,6 +948,16 @@ impl Message {
                 }
             }
             WAKE_INFO => Message::WakeInfo(serde_json::from_slice(payload).map_err(json_err)?),
+            PC_LOCKED => {
+                let b = payload.first().copied().unwrap_or(0);
+                Message::PcLocked {
+                    locked: b & 1 != 0,
+                    can_unlock: b & 2 != 0,
+                }
+            }
+            UNLOCK_REQUEST => Message::UnlockRequest,
+            UNLOCK_CHALLENGE => Message::UnlockChallenge(bytes32(payload)?),
+            UNLOCK_PROOF if payload.len() <= 80 => Message::UnlockProof(payload.to_vec()),
             PRIVACY => Message::Privacy(payload.first().is_some_and(|&b| b != 0)),
             INK => match InkEvent::decode(payload) {
                 Ok(e) => Message::Ink(e),
@@ -1140,6 +1173,13 @@ mod tests {
         assert!(read_message_max(&mut io::Cursor::new(&big), 50).is_err());
         assert!(read_message_max(&mut io::Cursor::new(&big), 200).is_ok());
         roundtrip(Message::AuthProof(vec![0x30, 1, 2]));
+        roundtrip(Message::PcLocked {
+            locked: true,
+            can_unlock: false,
+        });
+        roundtrip(Message::UnlockRequest);
+        roundtrip(Message::UnlockChallenge([9; 32]));
+        roundtrip(Message::UnlockProof(vec![0x30, 4]));
         roundtrip(Message::PairResult(PairResult {
             accepted: true,
             token: Some("cd".into()),

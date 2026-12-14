@@ -341,6 +341,16 @@ object Session {
             }
         }
 
+        override fun onPcLocked(locked: Boolean, canUnlock: Boolean) {
+            main.post {
+                if (current()) {
+                    pcLocked = locked
+                    Session.canUnlock = canUnlock
+                    ui?.onStateChanged()
+                }
+            }
+        }
+
         override fun onAppContext(context: AppTools.Context) {
             main.post {
                 if (current()) {
@@ -367,6 +377,9 @@ object Session {
     /** Mirror mode: the PC's monitors (empty if there's only one, or in second-screen mode). */
     var displays: List<String> = emptyList()
         private set
+    /** The PC is locked (Win+L), and whether it can be unlocked from here. */
+    var pcLocked = false
+    var canUnlock = false
     var currentDisplay = 0
         private set
 
@@ -430,6 +443,8 @@ object Session {
     }
 
     private fun ended(error: Throwable?, streamed: Boolean) {
+        pcLocked = false
+        canUnlock = false
         if (target == null) return
         // The camera and microphone belong to the connection that ended.
         stopCapture()

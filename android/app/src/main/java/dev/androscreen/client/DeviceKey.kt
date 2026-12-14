@@ -24,6 +24,10 @@ object DeviceKey {
     private val LABEL = "androscreen-device-auth-v1".toByteArray(Charsets.US_ASCII)
 
     /** What gets signed: label, the PC's certificate fingerprint, the PC's challenge. */
+    /** What we sign to unlock the PC's lock screen (see the host's pairing::unlock_message). */
+    fun unlockMessage(challenge: ByteArray): ByteArray =
+        "androscreen-unlock-v1\u0000".toByteArray(Charsets.US_ASCII) + challenge
+
     fun authMessage(certFingerprint: ByteArray, challenge: ByteArray): ByteArray =
         LABEL + certFingerprint + challenge
 

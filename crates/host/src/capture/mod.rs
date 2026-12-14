@@ -93,6 +93,32 @@ fn open_screen(display: usize, device: Option<&str>) -> Result<Box<dyn FrameSour
     Ok(Box::new(dxgi::DesktopDuplication::new(target)?))
 }
 
+/// Set in the lock-screen helper, which runs on the secure desktop on
+/// purpose: there a secure input desktop isn't a reason to wait.
+#[cfg(windows)]
+pub static ON_SECURE_DESKTOP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub fn on_secure_desktop() {
+    ON_SECURE_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The main monitor (the lock screen shows there).
+#[cfg(windows)]
+pub fn open_primary() -> Result<Box<dyn FrameSource>> {
+    Ok(Box::new(dxgi::DesktopDuplication::new(
+        dxgi::Target::Primary,
+    )?))
+}
+
+/// Whether the desktop getting input is the lock screen or another secure
+/// desktop (UAC).
+#[cfg(windows)]
+pub fn input_desktop_is_secure() -> bool {
+    dxgi::input_desktop_is_secure()
+}
+
 #[cfg(not(windows))]
 fn open_screen(_display: usize, _device: Option<&str>) -> Result<Box<dyn FrameSource>> {
     anyhow::bail!("screen capture is only implemented on Windows so far; use --source test-pattern")

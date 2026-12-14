@@ -64,6 +64,14 @@ object Protocol {
     const val PRIVACY: Int = 0x89
     /** PC -> tablet, JSON {macs}: the PC's network card addresses, for Wake-on-LAN. */
     const val WAKE_INFO: Int = 0x8A
+    /** Host -> client, 1 byte: bit 0 = PC locked, bit 1 = it can be unlocked from here. */
+    const val PC_LOCKED: Int = 0x90
+    /** Client -> host, empty: the user tapped Unlock. */
+    const val UNLOCK_REQUEST: Int = 0x91
+    /** Host -> client, 32 bytes from the PC's unlock service, to sign. */
+    const val UNLOCK_CHALLENGE: Int = 0x92
+    /** Client -> host: signature over [DeviceKey.unlockMessage]. */
+    const val UNLOCK_PROOF: Int = 0x93
 
     /** Host -> phone, UTF-8 reason, just before the host ends the session. */
     const val ERROR: Int = 0x60

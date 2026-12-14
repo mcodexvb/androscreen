@@ -114,6 +114,14 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
     out
 }
 
+/// What the phone signs to unlock the PC from its lock screen. The
+/// challenge comes from the PC's unlock service (which runs as SYSTEM), so
+/// software on the PC can't make one up; the prefix keeps these signatures
+/// apart from the connection proof below.
+pub fn unlock_message(challenge: &[u8; 32]) -> Vec<u8> {
+    [&b"androscreen-unlock-v1\0"[..], challenge].concat()
+}
+
 /// What the phone signs with its device key when the PC challenges it.
 /// Bound to the PC's certificate so a signature can't be used with another PC.
 pub fn device_auth_message(cert_fingerprint: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {

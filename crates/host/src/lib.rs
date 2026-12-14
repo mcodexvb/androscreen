@@ -27,6 +27,7 @@ pub mod service;
 pub mod share;
 mod tls;
 mod tunnel;
+pub mod unlock;
 mod wake;
 
 pub use capture::list_displays;
@@ -147,6 +148,14 @@ pub struct Args {
     /// both sides confirming the code). Paired phones don't need it again.
     #[arg(long, env = "ANDROSCREEN_PAIR_PASSWORD", hide_env_values = true)]
     pub pair_password: Option<String>,
+
+    /// Run as the "unlock from tablet" Windows service (started by Windows).
+    #[arg(long, hide = true)]
+    pub unlock_service: bool,
+
+    /// Lock-screen helper started by the unlock service; WxH of the tablet.
+    #[arg(long, hide = true, value_name = "WxH")]
+    pub unlock_helper: Option<String>,
 
     /// Path to adb, if it is not on PATH.
     #[arg(long, default_value = "adb")]

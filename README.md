@@ -372,6 +372,36 @@ converted (on several CPU cores, straight into the encoder's NV12 format). A
 still screen sends nothing but a refresh now and then, and typing or a moving
 pointer costs a small part of a full frame.
 
+## Locked PC (Win+L)
+
+Windows shows the lock screen on a protected desktop that normal apps can't
+see. When the PC locks, the tablet stays connected and says so, and the
+picture comes back by itself after you unlock.
+
+To unlock from the tablet, set it up once in the PC app (Settings > Unlock
+from the tablet, one admin prompt). That installs a small Windows service,
+`AndroScreenUnlock`, running as SYSTEM from `Program Files\AndroScreen`, and
+writes the public keys of the tablets paired at that moment into
+`%ProgramData%\AndroScreen\unlock-keys.json`, a folder only administrators
+and SYSTEM can change. Then, on a locked PC, tap **Unlock** on the tablet:
+
+1. The PC app asks the service over a local pipe. The service only answers
+   apps in the console session, and the app only trusts a pipe served from
+   session 0, so other programs can't pose as either side.
+2. The service sends a random challenge; the tablet signs it with its
+   hardware-held key (only within a minute of the tap). Unknown keys, bad
+   signatures and sessions that aren't really locked are refused; five
+   failures lock it out for ten minutes. A UAC prompt is never answered,
+   because it isn't a locked session.
+3. A helper then runs as SYSTEM on the lock screen, sends it to the tablet
+   and types only pointer and keyboard input. It quits once the PC is
+   unlocked, when the tablet goes, or after ten minutes.
+
+Residual risks: the keys are taken from `paired.json` (which this user can
+write) at the moment of setup, so set it up when you trust what runs on the
+PC; anything already running as this user can still ask the tablet's
+signed-in user to tap Unlock. Turn it off with **Turn off** in the same place.
+
 ## Known limitations
 
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
