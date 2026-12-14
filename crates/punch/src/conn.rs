@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ const MAX_RTO: Duration = Duration::from_secs(3);
 const MAX_RETRIES: u32 = 12;
 /// Out-of-order packets kept while a gap is repaired.
 const MAX_OOO: u32 = 4096;
+/// Packets waiting for the reader before new ones are refused.
+const DELIVER_QUEUE: usize = 2048;
 const KEEPALIVE: Duration = Duration::from_secs(5);
 /// Nothing heard for this long: the other side is gone.
 const DEAD_AFTER: Duration = Duration::from_secs(20);
@@ -58,7 +60,7 @@ pub(crate) struct Inner {
     pub(crate) id: u32,
     state: Mutex<State>,
     cv: Condvar,
-    deliver: Mutex<Option<Sender<Vec<u8>>>>,
+    deliver: Mutex<Option<SyncSender<Vec<u8>>>>,
     closed: AtomicBool,
 }
 
@@ -78,7 +80,9 @@ impl Conn {
         tag: [u8; 8],
         id: u32,
     ) -> (Self, Receiver<Vec<u8>>) {
-        let (tx, rx) = mpsc::channel();
+        // Bounded: when the reader falls behind, packets are left unacked
+        // and the sender slows down, instead of memory filling up.
+        let (tx, rx) = mpsc::sync_channel(DELIVER_QUEUE);
         let now = Instant::now();
         let inner = Arc::new(Inner {
             sock,
@@ -230,43 +234,75 @@ impl Inner {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        // The other side's NAT may give it a new port; follow it.
-        *self.peer.lock().unwrap() = from;
+        let from_peer = from == *self.peer.lock().unwrap();
         if p.kind == Kind::Close {
-            self.shut();
+            if from_peer {
+                self.shut();
+            }
             return;
         }
         let mut st = self.state.lock().unwrap();
-        st.last_heard = Instant::now();
+        // Only a packet that brings something new may move the stream to a
+        // new address (the other side's NAT changed its port). A recorded
+        // packet replayed from elsewhere brings nothing new, so it can't
+        // divert the stream.
+        let mut fresh = false;
         if matches!(p.kind, Kind::Data | Kind::Ack | Kind::Keepalive) {
-            self.on_ack(&mut st, p.ack, p.sack, p.kind == Kind::Ack);
+            fresh |= self.on_ack(&mut st, p.ack, p.sack, from_peer && p.kind == Kind::Ack) > 0;
         }
         if p.kind == Kind::Data {
             let deliver = self.deliver.lock().unwrap().clone();
             if p.seq == st.rcv_next {
-                if let Some(d) = &deliver {
-                    let _ = d.send(p.payload);
-                }
-                st.rcv_next += 1;
-                while let Some(data) = {
-                    let next = st.rcv_next;
-                    st.ooo.remove(&next)
-                } {
-                    if let Some(d) = &deliver {
-                        let _ = d.send(data);
-                    }
+                let delivered = match &deliver {
+                    Some(d) => !matches!(d.try_send(p.payload), Err(TrySendError::Full(_))),
+                    None => true,
+                };
+                if delivered {
+                    fresh = true;
                     st.rcv_next += 1;
+                    while let Some(data) = {
+                        let next = st.rcv_next;
+                        st.ooo.remove(&next)
+                    } {
+                        if let Some(d) = &deliver {
+                            if let Err(TrySendError::Full(data)) = d.try_send(data) {
+                                let next = st.rcv_next;
+                                st.ooo.insert(next, data);
+                                break;
+                            }
+                        }
+                        st.rcv_next += 1;
+                    }
                 }
-            } else if p.seq > st.rcv_next && p.seq - st.rcv_next < MAX_OOO {
-                st.ooo.entry(p.seq).or_insert(p.payload);
+            } else if p.seq > st.rcv_next
+                && p.seq - st.rcv_next < MAX_OOO
+                && !st.ooo.contains_key(&p.seq)
+            {
+                fresh = true;
+                st.ooo.insert(p.seq, p.payload);
+            }
+            if fresh || from_peer {
+                st.last_heard = Instant::now();
             }
             let (ack, sack) = Self::ack_fields(&st);
             drop(st);
+            if fresh {
+                *self.peer.lock().unwrap() = from;
+            }
             self.send_raw(Kind::Ack, 0, ack, sack, &[]);
+            return;
+        }
+        // Replays from elsewhere don't keep a dead stream alive.
+        if fresh || from_peer {
+            st.last_heard = Instant::now();
+        }
+        drop(st);
+        if fresh {
+            *self.peer.lock().unwrap() = from;
         }
     }
 
-    fn on_ack(&self, st: &mut State, ack: u32, sack: u64, pure_ack: bool) {
+    fn on_ack(&self, st: &mut State, ack: u32, sack: u64, pure_ack: bool) -> u32 {
         let now = Instant::now();
         let mut newly = 0u32;
         let mut sample = None;
@@ -331,6 +367,7 @@ impl Inner {
             }
         }
         st.last_ack = ack;
+        newly
     }
 
     fn tick(&self) {

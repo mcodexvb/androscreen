@@ -198,6 +198,89 @@ mod tests {
         assert!(got == data, "data differs after loss");
     }
 
+    /// A slow reader doesn't make memory grow: the sender is held back,
+    /// and everything still arrives once the reader catches up.
+    #[test]
+    fn slow_reader_holds_the_sender_back() {
+        let token = "slow";
+        let pc = Hub::bind(0, Role::Pc).unwrap();
+        pc.add_pairing(token);
+        let accepted = pc.accept_channel();
+        let tablet = Hub::bind(0, Role::Tablet).unwrap();
+        let pc_addr: SocketAddr = ([127, 0, 0, 1], pc.local_port()).into();
+        let peer = tablet
+            .punch(token, 5, &[pc_addr], Duration::from_secs(5))
+            .unwrap();
+        let (tconn, _tin) = tablet.open(token, 5, peer);
+        let a = accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        let data: Vec<u8> = (0..6_000_000u32).map(|i| (i % 253) as u8).collect();
+        let send = data.clone();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = sent.clone();
+        std::thread::spawn(move || {
+            tconn.write(&send).unwrap();
+            s2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // Nobody reads for a while: the sender must not be able to finish.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!sent.load(std::sync::atomic::Ordering::SeqCst));
+        let mut got = Vec::new();
+        while got.len() < data.len() {
+            got.extend(a.incoming.recv_timeout(Duration::from_secs(20)).unwrap());
+        }
+        assert!(got == data);
+    }
+
+    /// Packets recorded and replayed from another address don't divert or
+    /// end the stream.
+    #[test]
+    fn replays_from_elsewhere_are_harmless() {
+        use crate::packet::{Kind, Packet};
+        let token = "replay";
+        let pc = Hub::bind(0, Role::Pc).unwrap();
+        pc.add_pairing(token);
+        let accepted = pc.accept_channel();
+        let tablet = Hub::bind(0, Role::Tablet).unwrap();
+        let pc_addr: SocketAddr = ([127, 0, 0, 1], pc.local_port()).into();
+        let peer = tablet
+            .punch(token, 11, &[pc_addr], Duration::from_secs(5))
+            .unwrap();
+        let (tconn, _tin) = tablet.open(token, 11, peer);
+        let a = accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        tconn.write(b"first").unwrap();
+        assert_eq!(
+            a.incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"first"
+        );
+        // The attacker has a copy of packet 1 and a Close, made with the real
+        // keys (as if recorded on the way), and sends them from elsewhere.
+        let key = Keys::from_token(token).packet_key();
+        let tag = Keys::from_token(token).tag();
+        let attacker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for kind in [Kind::Data, Kind::Close] {
+            let p = Packet {
+                kind,
+                tag,
+                conn: 11,
+                seq: 1,
+                ack: 0,
+                sack: 0,
+                payload: b"first".to_vec(),
+            };
+            attacker.send_to(&p.encode(&key), pc_addr).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!a.conn.is_closed(), "a replayed Close ended the stream");
+        tconn.write(b"second").unwrap();
+        assert_eq!(
+            a.incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"second"
+        );
+        // And the PC still answers the real tablet, not the attacker.
+        a.conn.write(b"reply").unwrap();
+        assert_eq!(_tin.recv_timeout(Duration::from_secs(5)).unwrap(), b"reply");
+    }
+
     /// A hub ignores probes made with another pairing's keys.
     #[test]
     fn strangers_cannot_open_streams() {

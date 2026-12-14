@@ -458,5 +458,23 @@ mod tests {
         assert_eq!(txid, [9; 12]);
         assert_eq!(a, "203.0.113.5:40000".parse().unwrap());
         assert!(parse_stun(&b[..10]).is_none());
+        // Truncated or lying attribute lengths don't panic.
+        let mut bad = b.clone();
+        bad[22] = 0xff;
+        let _ = parse_stun(&bad);
+        for n in 0..b.len() {
+            let _ = parse_stun(&b[..n]);
+        }
+    }
+
+    #[test]
+    fn stale_or_reflected_probes_are_refused() {
+        let mut p = probe_packet([1; 8], 3, Role::Tablet, Kind::Probe);
+        assert!(probe_ok(&p, Role::Tablet));
+        // Our own probe sent back to us.
+        assert!(!probe_ok(&p, Role::Pc));
+        // Recorded long ago.
+        p.payload[1..9].copy_from_slice(&(now() - 600).to_be_bytes());
+        assert!(!probe_ok(&p, Role::Tablet));
     }
 }

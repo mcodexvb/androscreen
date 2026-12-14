@@ -188,7 +188,20 @@ impl Service {
             .flatten();
         // Hole punching for tablets behind routers that let nothing in.
         let tunnel = (args.internet && !args.bind.is_loopback())
-            .then(|| crate::tunnel::spawn(port, control.clone(), host.paired.clone()))
+            .then(|| {
+                crate::tunnel::spawn(
+                    SocketAddr::new(
+                        if args.bind.is_unspecified() {
+                            IpAddr::V4(Ipv4Addr::LOCALHOST)
+                        } else {
+                            args.bind
+                        },
+                        port,
+                    ),
+                    control.clone(),
+                    host.paired.clone(),
+                )
+            })
             .flatten();
         log::info!(
             "\"{}\" waiting for a phone on {}:{port} (certificate {})",

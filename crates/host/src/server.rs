@@ -87,8 +87,8 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
             // A tablet coming through a punched tunnel arrives from this PC
             // (see tunnel.rs); it counts as the internet address behind it.
             let via = peer;
-            let tunneled = ctl.tunnels.lock().unwrap().get(&peer).copied();
-            let peer = tunneled.unwrap_or(peer);
+            let (peer, tunneled) = through_tunnel(peer, &ctl.tunnels.lock().unwrap());
+            let tunneled = tunneled.then_some(peer);
             {
                 let gateways = if args.internet {
                     crate::internet::gateways()
@@ -140,6 +140,19 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
         // the stop within a quarter second (see tls::Guard).
     });
     log::info!("host stopped");
+}
+
+/// The address a connection really comes from: a connection from one of our
+/// tunnel bridges (see tunnel.rs) stands for the tablet's internet address.
+/// The flag says it came through a tunnel, so it never counts as local.
+fn through_tunnel(
+    peer: std::net::SocketAddr,
+    tunnels: &HashMap<std::net::SocketAddr, std::net::SocketAddr>,
+) -> (std::net::SocketAddr, bool) {
+    match tunnels.get(&peer) {
+        Some(real) => (*real, true),
+        None => (peer, false),
+    }
 }
 
 /// Takes a connection slot for `ip` if the limits allow it.
@@ -736,6 +749,12 @@ fn read_loop(
                 return;
             }
         };
+        // Turning control off on the PC ends privacy mode too: a view-only
+        // tablet must not keep the PC's own screen black.
+        if privacy.is_some() && !perms.control() {
+            privacy = None;
+            log::info!("privacy mode off: the tablet may no longer control this PC");
+        }
         let event = match msg {
             Message::Ping(t) => Incoming::Ping(t),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
@@ -819,6 +838,11 @@ fn read_loop(
                     }
                 }
             }
+            // Files turned off during a transfer: drop the partial file.
+            Message::FileData { id, .. } if !perms.files() => match files.end(id, false) {
+                Some(msg) => Incoming::Notice(msg),
+                None => continue,
+            },
             Message::FileData { id, data } => match files.data(id, &data) {
                 Ok(()) => continue,
                 Err(e) => {
@@ -1281,6 +1305,18 @@ mod tests {
         let answer = phone.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
         (r, answer)
+    }
+
+    #[test]
+    fn tunneled_connections_are_never_local() {
+        let mut t = HashMap::new();
+        let bridge: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        // Even a tablet whose internet address looks private (carrier NAT).
+        let far: std::net::SocketAddr = "100.70.1.2:40000".parse().unwrap();
+        t.insert(bridge, far);
+        assert_eq!(through_tunnel(bridge, &t), (far, true));
+        let other: std::net::SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        assert_eq!(through_tunnel(other, &t), (other, false));
     }
 
     #[test]

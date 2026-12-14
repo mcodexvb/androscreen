@@ -6,7 +6,7 @@
 //! tunnel (`Control::tunnels`), so it counts as an internet peer: login
 //! with a device key only, never pairing.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,8 @@ use androscreen_punch::{bridge, Accepted, PcPunch, Status, PC_PORT};
 use crate::identity::PairedDevices;
 use crate::service::Control;
 
-pub fn spawn(port: u16, ctl: Arc<Control>, paired: Arc<PairedDevices>) -> Option<PcPunch> {
+/// `target` is our own listener.
+pub fn spawn(target: SocketAddr, ctl: Arc<Control>, paired: Arc<PairedDevices>) -> Option<PcPunch> {
     let tokens = move || {
         paired
             .list()
@@ -25,7 +26,6 @@ pub fn spawn(port: u16, ctl: Arc<Control>, paired: Arc<PairedDevices>) -> Option
             .map(|d| d.token_hash)
             .collect::<Vec<_>>()
     };
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let on_stream = move |a: Accepted| {
         if let Err(e) = attach(a, target, &ctl) {
             log::warn!("tunnel: {e:#}");
@@ -65,8 +65,8 @@ pub fn spawn(port: u16, ctl: Arc<Control>, paired: Arc<PairedDevices>) -> Option
 /// the listener sees where it really comes from.
 fn attach(a: Accepted, target: SocketAddr, ctl: &Control) -> anyhow::Result<()> {
     use socket2::{Domain, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-    s.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let s = Socket::new(Domain::for_address(target), Type::STREAM, None)?;
+    s.bind(&SocketAddr::new(target.ip(), 0).into())?;
     let local = s
         .local_addr()?
         .as_socket()
