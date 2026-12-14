@@ -1243,6 +1243,7 @@ fn stream_loop<W: Write>(
                     true
                 }
                 Ok(None) => false,
+                Err(e) if e.chain().any(|c| c.is::<capture::CaptureLost>()) => return Err(e),
                 Err(e) => {
                     // The GPU path doesn't work on this PC: go through the
                     // CPU from now on.

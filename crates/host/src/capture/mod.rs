@@ -12,6 +12,21 @@ mod cursor;
 mod dxgi;
 mod test_pattern;
 
+/// Marks an error where the screen itself can't be captured any more (as
+/// opposed to a GPU step failing): the session restarts instead of falling
+/// back to CPU conversion.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct CaptureLost;
+
+impl std::fmt::Display for CaptureLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("screen capture lost")
+    }
+}
+
+impl std::error::Error for CaptureLost {}
+
 pub trait FrameSource {
     /// Size of the frames this source produces.
     fn size(&self) -> (u32, u32);

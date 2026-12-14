@@ -10,7 +10,7 @@ use super::cursor::{self, Shape, ShapeKind};
 use super::FrameSource;
 use crate::convert::BgraFrame;
 use crate::input::Rect;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -261,7 +261,9 @@ impl DesktopDuplication {
         // the session ends and the tablet reconnects with a fresh one (it
         // does that by itself), instead of showing a frozen picture.
         if streak >= MAX_LOST_STREAK {
-            bail!("screen capture keeps failing (secure desktop or display change); restarting the session");
+            return Err(anyhow::Error::new(super::CaptureLost)).context(
+                "screen capture keeps failing (secure desktop or display change); restarting the session",
+            );
         }
         // Lost again right away: wait a little longer each time (up to a
         // second) instead of spinning while the screen is locked.
@@ -302,7 +304,9 @@ impl DesktopDuplication {
                 }
             }
         }
-        Err(last_err.unwrap()).context("the monitor did not come back after a display change")
+        Err(last_err.unwrap())
+            .context(super::CaptureLost)
+            .context("the monitor did not come back after a display change")
     }
 
     /// The rectangles that changed in the frame just acquired: where areas
