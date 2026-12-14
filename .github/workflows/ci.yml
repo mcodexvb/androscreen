@@ -47,7 +47,9 @@ jobs:
       - run: cargo clippy -p androscreen-desktop --all-targets -- -D warnings
       - run: cargo test -p androscreen-desktop
       - name: Build the virtual camera and the unlock service
-        run: cargo build --release -p androscreen-vcam -p androscreen-host --bin androscreen
+        run: |
+          cargo build --release -p androscreen-vcam
+          cargo build --release -p androscreen-host --bin androscreen
       - name: Build installer
         working-directory: crates/desktop
         run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.camera.conf.json
