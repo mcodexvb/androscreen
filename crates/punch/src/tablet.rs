@@ -48,8 +48,10 @@ pub fn connect(rv: &Arc<Rendezvous>, access_token: &str, timeout: Duration) -> R
     }
     // Ask the PC to punch back (it checks every few seconds). Publishing
     // takes a few seconds, so it runs while we look up the PC.
+    let mut all: Vec<String> = endpoints.iter().map(|e| e.to_string()).collect();
+    all.extend(hub.local_endpoint().map(|e| e.to_string()));
     let rec = Record {
-        endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+        endpoints: all,
         time: now(),
         conn,
     };

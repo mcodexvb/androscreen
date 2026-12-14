@@ -55,6 +55,9 @@ const MAX_CONNECTIONS: usize = 16;
 /// Connections at once from one local address, so a stranger opening many
 /// connections can't crowd out the paired tablet.
 const MAX_PER_ADDRESS: usize = 3;
+/// Per internet address: two, so a reachability check that hasn't closed
+/// yet doesn't lock out the real connection right behind it.
+const MAX_PER_INTERNET_ADDRESS: usize = 2;
 /// With internet access on: at most this many of the slots go to peers
 /// outside the local network, one per address, so a botnet can't take them
 /// all and the tablet at home can always get in.
@@ -171,7 +174,7 @@ fn admit(
     let ok = if is_local(ip) {
         total < MAX_CONNECTIONS && mine < MAX_PER_ADDRESS
     } else {
-        non_local < MAX_NON_LOCAL && mine < 1
+        non_local < MAX_NON_LOCAL && mine < MAX_PER_INTERNET_ADDRESS
     };
     if ok {
         *counts.entry(ip).or_insert(0) += 1;
@@ -1329,9 +1332,11 @@ mod tests {
         }
         assert!(!admit(&mut c, lan, local), "per-address limit");
         let far = |i: u8| -> IpAddr { format!("203.0.113.{i}").parse().unwrap() };
-        assert!(admit(&mut c, far(1), local));
-        assert!(!admit(&mut c, far(1), local), "one per internet address");
-        for i in 2..=MAX_NON_LOCAL as u8 {
+        for _ in 0..MAX_PER_INTERNET_ADDRESS {
+            assert!(admit(&mut c, far(1), local));
+        }
+        assert!(!admit(&mut c, far(1), local), "per internet address limit");
+        for i in 2..=(MAX_NON_LOCAL - MAX_PER_INTERNET_ADDRESS + 1) as u8 {
             assert!(admit(&mut c, far(i), local));
         }
         assert!(!admit(&mut c, far(99), local), "internet peers capped");

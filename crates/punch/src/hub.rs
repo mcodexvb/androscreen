@@ -155,6 +155,15 @@ impl Hub {
         result
     }
 
+    /// This socket's address on the local network (the interface that
+    /// routes to the internet), for when both sides sit behind the same NAT.
+    pub fn local_endpoint(&self) -> Option<SocketAddr> {
+        let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+        probe.connect("8.8.8.8:53").ok()?;
+        let ip = probe.local_addr().ok()?.ip();
+        (!ip.is_unspecified()).then(|| SocketAddr::new(ip, self.local_port()))
+    }
+
     /// Public endpoints from every STUN server that answers (deduplicated).
     /// Two different answers mean the NAT gives each destination its own
     /// port, which makes punching unlikely to work.
@@ -199,7 +208,7 @@ impl Hub {
             // Mobile carriers often give each destination its own port,
             // usually close to the one STUN saw. Probing the ports around
             // it finds the one the other side's NAT opened toward us.
-            for t in targets.iter().filter(|t| t.is_ipv4()) {
+            for t in targets.iter().filter(|t| is_public_v4(t)) {
                 for port in spray_ports(t.port(), round) {
                     let _ = self
                         .shared
@@ -256,6 +265,18 @@ impl Hub {
             .get(&tag)
             .map(|p| p.keys.clone())
             .unwrap_or_else(|| Keys::from_token(token))
+    }
+}
+
+fn is_public_v4(a: &SocketAddr) -> bool {
+    match a.ip() {
+        std::net::IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64))
+        }
+        _ => false,
     }
 }
 

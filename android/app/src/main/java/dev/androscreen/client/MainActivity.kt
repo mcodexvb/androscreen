@@ -970,7 +970,16 @@ class MainActivity : Activity(), Session.Ui {
             return
         }
         val remote = settings.internetAddresses(fp!!)
-        reachAndConnect(last.name, listOf(QrLink.Endpoint(last.address, last.port)), remote, fp)
+        status.text = "Looking for ${last.name}…"
+        status.setTextColor(TEXT_DIM)
+        // The PC may be on another network than last time (a hotspot): ask
+        // the network where it is now, and try that first.
+        Thread {
+            val here = try { Discovery.scan(applicationContext, 1000) } catch (e: Exception) { emptyList() }
+            val local = here.filter { it.fingerprint == fp }.map { QrLink.Endpoint(it.address, it.port) } +
+                QrLink.Endpoint(last.address, last.port)
+            runOnUiThread { reachAndConnect(last.name, local.distinct(), remote, fp) }
+        }.start()
     }
 
     /**

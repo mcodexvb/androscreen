@@ -131,8 +131,13 @@ fn run(
             let keys = Keys::from_token(t);
             if !endpoints.is_empty() && published.get(t).is_none_or(|at| at.elapsed() >= REPUBLISH)
             {
+                // The LAN address too: a tablet behind the same NAT (same
+                // hotspot, same carrier) reaches us there, since few NATs
+                // loop traffic back in.
+                let mut all: Vec<String> = endpoints.iter().map(|e| e.to_string()).collect();
+                all.extend(hub.local_endpoint().map(|e| e.to_string()));
                 let rec = Record {
-                    endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+                    endpoints: all,
                     time: now(),
                     conn: 0,
                 };
