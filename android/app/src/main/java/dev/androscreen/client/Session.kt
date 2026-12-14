@@ -213,6 +213,24 @@ object Session {
         appContext = null
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
+        if (!t.tunnel && attempt > 0 && t.fingerprint != null) {
+            // Reconnecting: the tablet (or PC) may have moved to another
+            // network. Look for the PC first and follow it to its new address.
+            val gen = generation
+            Thread {
+                val here = try { Discovery.scan(app, 800) } catch (e: Exception) { emptyList() }
+                val f = here.firstOrNull { it.fingerprint == t.fingerprint }
+                main.post {
+                    if (gen != generation || target !== t) return@post
+                    val next = if (f != null) t.copy(first = f.address, second = f.port) else t
+                    if (f != null && f.address != t.first) Log.i(TAG, "the PC is now at ${f.address}")
+                    target = next
+                    client = StreamClient(app, next.first, next.second, next.info, paired, Bound(generation), next.fingerprint)
+                        .also { it.start() }
+                }
+            }.start()
+            return
+        }
         if (!t.tunnel) {
             client = StreamClient(app, t.first, t.second, t.info, paired, Bound(generation), t.fingerprint).also { it.start() }
             return

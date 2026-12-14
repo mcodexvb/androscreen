@@ -325,6 +325,7 @@ class StreamClient(
 
             while (running.get()) {
                 val frame = Protocol.read(input) ?: break
+                lastHeard = System.currentTimeMillis()
                 when (frame.type) {
                     Protocol.VIDEO -> {
                         val p = Protocol.parseVideo(frame.payload)
@@ -462,9 +463,21 @@ class StreamClient(
         listener.onPaired(name)
     }
 
+    /** When the PC was last heard from (it answers every ping). */
+    @Volatile private var lastHeard = System.currentTimeMillis()
+
     private fun startPinger() {
+        lastHeard = System.currentTimeMillis()
         Thread({
             while (running.get()) {
+                // Nothing from the PC for a while (the tablet changed networks,
+                // or the link died without a reset): close the socket so the
+                // session reconnects right away instead of freezing.
+                if (System.currentTimeMillis() - lastHeard > SILENCE_MS) {
+                    Log.i(TAG, "nothing from the PC for ${SILENCE_MS / 1000} s; reconnecting")
+                    try { socket?.close() } catch (ignored: Exception) {}
+                    break
+                }
                 send(Protocol.PING, Protocol.u64(System.nanoTime()))
                 try { Thread.sleep(PING_INTERVAL_MS) } catch (ignored: InterruptedException) { break }
             }
@@ -475,5 +488,6 @@ class StreamClient(
         private const val TAG = "AndroScreen"
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val PING_INTERVAL_MS = 2000L
+        private const val SILENCE_MS = 7000L
     }
 }

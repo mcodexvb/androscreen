@@ -299,8 +299,10 @@ fn run(port: u16, ctl: &Control) {
                         note = "Your router is behind another router or the provider's network, so only IPv6 may work from outside.".into();
                     }
                     mapping = Some(m);
+                    ctl.upnp_mapped.store(true, Ordering::SeqCst);
                 }
                 Err(e) => {
+                    ctl.upnp_mapped.store(false, Ordering::SeqCst);
                     log::info!("internet: {e}");
                     if let Some(ip) = stun_public_v4() {
                         // Works only if the port was forwarded by hand.
@@ -332,6 +334,7 @@ fn run(port: u16, ctl: &Control) {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    ctl.upnp_mapped.store(false, Ordering::SeqCst);
     if let Some(m) = mapping {
         let _ = m
             .gateway

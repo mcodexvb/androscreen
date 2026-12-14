@@ -110,8 +110,15 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
                     continue;
                 }
             }
-            let local =
-                tunneled.is_none() && crate::internet::is_local_peer(peer.ip(), args.internet);
+            // The router's own address counts as the internet only while it
+            // forwards our port (UPnP): then internet peers can show up from
+            // it. A phone hosting the PC's hotspot is the PC's router too, and
+            // must be able to pair.
+            let local = tunneled.is_none()
+                && crate::internet::is_local_peer(
+                    peer.ip(),
+                    args.internet && ctl.upnp_mapped.load(Ordering::SeqCst),
+                );
             if tunneled.is_some() {
                 log::info!("connection from {peer} (through a tunnel)");
             } else {
@@ -1260,6 +1267,7 @@ mod tests {
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
             tunnels: Mutex::new(HashMap::new()),
+            upnp_mapped: AtomicBool::new(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1388,6 +1396,7 @@ mod tests {
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
             tunnels: Mutex::new(HashMap::new()),
+            upnp_mapped: AtomicBool::new(false),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

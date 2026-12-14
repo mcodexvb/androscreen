@@ -115,6 +115,9 @@ pub(crate) struct Control {
     /// Connections from punched tunnels: our local end -> the tablet's
     /// internet address.
     pub tunnels: Mutex<std::collections::HashMap<SocketAddr, SocketAddr>>,
+    /// The router forwards our port (UPnP), so internet peers may appear to
+    /// come from the router's own address.
+    pub upnp_mapped: AtomicBool,
 }
 
 impl Control {
@@ -172,6 +175,7 @@ impl Service {
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
             tunnels: Mutex::new(std::collections::HashMap::new()),
+            upnp_mapped: AtomicBool::new(false),
         });
         let discovery = if !args.no_discovery && !args.bind.is_loopback() {
             discovery::spawn(
