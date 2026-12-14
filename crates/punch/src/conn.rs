@@ -265,11 +265,19 @@ impl Inner {
         if p.kind == Kind::Data {
             let deliver = self.deliver.lock().unwrap().clone();
             if p.seq == st.rcv_next {
-                let delivered = match &deliver {
-                    Some(d) => !matches!(d.try_send(p.payload), Err(TrySendError::Full(_))),
-                    None => true,
+                let refused = match &deliver {
+                    Some(d) => match d.try_send(p.payload) {
+                        Err(TrySendError::Full(data)) => Some(data),
+                        _ => None,
+                    },
+                    None => None,
                 };
-                if delivered {
+                if let Some(data) = refused {
+                    // The reader is behind: keep the packet (unacknowledged)
+                    // and hand it over from `tick` as soon as there's room,
+                    // instead of waiting for the sender's backed-off resend.
+                    st.ooo.entry(p.seq).or_insert(data);
+                } else {
                     fresh = true;
                     st.rcv_next += 1;
                     while let Some(data) = {
@@ -366,6 +374,11 @@ impl Inner {
             }
         }
         if newly > 0 {
+            // Progress: the path works, so packets still waiting start their
+            // resend timers afresh instead of at a backed-off wait.
+            for seg in st.inflight.values_mut() {
+                seg.retries = 0;
+            }
             for _ in 0..newly {
                 if st.delayed {
                     break;
@@ -406,6 +419,31 @@ impl Inner {
             log::info!("tunnel {}: nothing heard for 20 s; closing", self.id);
             self.shut();
             return;
+        }
+        // Hand over packets the reader had no room for; acknowledge at once
+        // so the sender carries on.
+        let mut caught_up = false;
+        if let Some(d) = self.deliver.lock().unwrap().clone() {
+            loop {
+                let next = st.rcv_next;
+                let Some(data) = st.ooo.remove(&next) else {
+                    break;
+                };
+                match d.try_send(data) {
+                    Ok(()) => {
+                        st.rcv_next += 1;
+                        caught_up = true;
+                    }
+                    Err(TrySendError::Full(data)) | Err(TrySendError::Disconnected(data)) => {
+                        st.ooo.insert(next, data);
+                        break;
+                    }
+                }
+            }
+        }
+        if caught_up {
+            let (ack, sack) = Self::ack_fields(&st);
+            self.send_raw(Kind::Ack, 0, ack, sack, &[]);
         }
         let rto = st.rto;
         let mut resend = Vec::new();
