@@ -48,7 +48,14 @@ object Session {
     var retryIn = 0
         private set
 
-    private data class Target(val first: String, val second: Int, val info: Protocol.HelloInfo, val fingerprint: String?)
+    /** Where to connect. With [tunnel], [first] is the PC's name and the address comes from hole punching. */
+    private data class Target(
+        val first: String,
+        val second: Int,
+        val info: Protocol.HelloInfo,
+        val fingerprint: String?,
+        val tunnel: Boolean = false,
+    )
     private var target: Target? = null
     private var attempt = 0
     private var reconnectStarted = 0L
@@ -71,6 +78,23 @@ object Session {
         start()
         ConnectionService.start(app)
     }
+
+    /**
+     * Connects to a paired PC on another network through hole punching (see
+     * [Punch]); reconnects punch again.
+     */
+    fun connectTunnel(name: String, fingerprint: String, info: Protocol.HelloInfo) {
+        if (client != null || punching) return
+        main.removeCallbacks(retry)
+        target = Target(name, 0, info, fingerprint, tunnel = true)
+        attempt = 0
+        message = "Reaching $name through the internet…"
+        start()
+        ConnectionService.start(app)
+    }
+
+    /** A hole punch is in progress (no client yet). */
+    @Volatile private var punching = false
 
     /** The user ended the session. */
     // --- camera and microphone for the PC ---
@@ -184,12 +208,41 @@ object Session {
     }
 
     private fun start() {
-        val (host, port, info, fingerprint) = target ?: return
+        val t = target ?: return
         displays = emptyList()
         appContext = null
         setState(if (attempt == 0) State.CONNECTING else State.RECONNECTING)
         generation += 1
-        client = StreamClient(app, host, port, info, paired, Bound(generation), fingerprint).also { it.start() }
+        if (!t.tunnel) {
+            client = StreamClient(app, t.first, t.second, t.info, paired, Bound(generation), t.fingerprint).also { it.start() }
+            return
+        }
+        val gen = generation
+        val token = t.fingerprint?.let { paired.get(it)?.token }
+        if (token.isNullOrEmpty()) {
+            ended(SetupException("Pair with this PC on the same network first."), false)
+            return
+        }
+        punching = true
+        Thread {
+            val result = try { Result.success(Punch.open(token)) } catch (e: Exception) { Result.failure(e) }
+            main.post {
+                punching = false
+                if (gen != generation || target !== t) return@post
+                result.fold(
+                    onSuccess = { port ->
+                        client = StreamClient(app, "127.0.0.1", port, t.info, paired, Bound(generation), t.fingerprint)
+                            .also { it.start() }
+                    },
+                    // A failed punch is worth retrying while reconnecting
+                    // (the networks may have changed), not on a first try.
+                    onFailure = { e ->
+                        val why = e.message ?: "$e"
+                        ended(if (attempt == 0) SetupException(why) else java.io.IOException(why), false)
+                    },
+                )
+            }
+        }.start()
     }
 
     private fun setState(s: State) {
@@ -332,7 +385,7 @@ object Session {
             val fp = c.peerFingerprint
             // Keep the local address as "last used" when this session came in
             // over the internet; the internet addresses are stored per PC.
-            settings.lastPc = if (!Networks.isLocalAddress(t.first) && old != null && old.fingerprint == fp) {
+            settings.lastPc = if ((t.tunnel || !Networks.isLocalAddress(t.first)) && old != null && old.fingerprint == fp) {
                 old.copy(name = c.hostName ?: old.name)
             } else {
                 Settings.LastPc(t.first, t.second, c.hostName ?: t.first, fp)

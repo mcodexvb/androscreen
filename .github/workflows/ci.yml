@@ -15,6 +15,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy -p androscreen-punch --features jni --all-targets -- -D warnings
       - run: cargo test
 
   rust-windows:
@@ -72,6 +73,19 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v6
+      # The hole-punching library (crates/punch) for each Android ABI.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Build the native library
+        working-directory: .
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 \
+            -o android/app/src/main/jniLibs build --release -p androscreen-punch --features jni
+          ls -la android/app/src/main/jniLibs/*
       # Sign with the private key when the repository has it, so nobody else
       # can make an APK that installs over ours. Without the secrets (forks)
       # the committed debug key is used.

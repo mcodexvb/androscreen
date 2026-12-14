@@ -23,6 +23,7 @@ pub mod server;
 pub mod service;
 pub mod share;
 mod tls;
+mod tunnel;
 mod wake;
 
 pub use capture::list_displays;

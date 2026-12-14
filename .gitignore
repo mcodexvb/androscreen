@@ -7,3 +7,4 @@ android/.idea/
 *.iml
 .DS_Store
 crates/desktop/gen/
+android/app/src/main/jniLibs/

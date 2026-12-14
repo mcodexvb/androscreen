@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 androscreen-protocol = { path = "../protocol" }
+androscreen-punch = { path = "../punch" }
 camshare = { package = "androscreen-camshare", path = "../camshare" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

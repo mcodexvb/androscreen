@@ -899,6 +899,17 @@ class MainActivity : Activity(), Session.Ui {
         Session.connect(host, port, info, fingerprint)
     }
 
+    private fun connectTunnel(name: String, fingerprint: String) {
+        askForNotifications()
+        val size = screenSize()
+        val q = settings.quality
+        val info = Protocol.HelloInfo(
+            "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi,
+            q.maxKbps, q.maxFps)
+        lastRtt = -1
+        Session.connectTunnel(name, fingerprint, info)
+    }
+
     /** The connection notification has the Disconnect button; Android 13+ asks first. */
     private fun askForNotifications() {
         if (Build.VERSION.SDK_INT < 33) return
@@ -945,11 +956,12 @@ class MainActivity : Activity(), Session.Ui {
     /** "Connect to <last PC>": its local address first, then its internet addresses. */
     private fun connectLast(last: Settings.LastPc) {
         val fp = last.fingerprint
-        val remote = if (fp != null && paired.get(fp) != null) settings.internetAddresses(fp) else emptyList()
-        if (remote.isEmpty()) {
+        val isPaired = fp != null && paired.get(fp) != null
+        if (!isPaired) {
             connect(last.address, last.port, fp)
             return
         }
+        val remote = settings.internetAddresses(fp!!)
         reachAndConnect(last.name, listOf(QrLink.Endpoint(last.address, last.port)), remote, fp)
     }
 
@@ -977,7 +989,14 @@ class MainActivity : Activity(), Session.Ui {
             threads.forEach { it.join() }
             val pick = all.firstOrNull { it in ok }
             runOnUiThread {
-                if (pick == null) {
+                val canPunch = pick == null && fingerprint != null && paired.get(fingerprint) != null
+                if (canPunch && Session.state == Session.State.IDLE && Session.client == null) {
+                    // Not on this network and no direct way in: punch through
+                    // both routers (works when the PC allows internet access).
+                    status.text = "Not on this network. Reaching $name through the internet (up to a minute)…"
+                    status.setTextColor(TEXT_DIM)
+                    connectTunnel(name, fingerprint!!)
+                } else if (pick == null) {
                     status.text = if (remote.isEmpty()) {
                         "Couldn't reach $name. Make sure AndroScreen is sharing on the PC and both are on the same Wi-Fi or hotspot."
                     } else {

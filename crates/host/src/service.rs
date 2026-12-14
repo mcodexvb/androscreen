@@ -112,6 +112,9 @@ pub(crate) struct Control {
     pub streaming: AtomicBool,
     /// Held while a new phone pairs; there is only one pairing at a time.
     pub pairing: Mutex<()>,
+    /// Connections from punched tunnels: our local end -> the tablet's
+    /// internet address.
+    pub tunnels: Mutex<std::collections::HashMap<SocketAddr, SocketAddr>>,
 }
 
 impl Control {
@@ -131,6 +134,7 @@ pub struct Service {
     thread: Option<JoinHandle<()>>,
     discovery: Option<JoinHandle<()>>,
     internet: Option<JoinHandle<()>>,
+    tunnel: Option<androscreen_punch::PcPunch>,
 }
 
 fn dual_stack_listener(port: u16) -> Result<TcpListener> {
@@ -167,6 +171,7 @@ impl Service {
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
+            tunnels: Mutex::new(std::collections::HashMap::new()),
         });
         let discovery = if !args.no_discovery && !args.bind.is_loopback() {
             discovery::spawn(
@@ -180,6 +185,10 @@ impl Service {
         };
         let internet = (args.internet && !args.bind.is_loopback())
             .then(|| crate::internet::spawn(port, control.clone()))
+            .flatten();
+        // Hole punching for tablets behind routers that let nothing in.
+        let tunnel = (args.internet && !args.bind.is_loopback())
+            .then(|| crate::tunnel::spawn(port, control.clone(), host.paired.clone()))
             .flatten();
         log::info!(
             "\"{}\" waiting for a phone on {}:{port} (certificate {})",
@@ -212,6 +221,7 @@ impl Service {
             thread: Some(thread),
             discovery,
             internet,
+            tunnel,
         })
     }
 
@@ -253,6 +263,7 @@ impl Service {
             return;
         };
         self.control.stop.store(true, Ordering::SeqCst);
+        self.tunnel.take();
         if let Some(s) = self.control.active.lock().unwrap().as_ref() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }

@@ -26,6 +26,8 @@ crates/host       PC host library + `androscreen` command-line tool: capture (DX
 crates/camshare   shared-memory layout between the host and the virtual camera
 crates/vcam       Windows 11 virtual camera (Media Foundation media source DLL)
 crates/desktop    AndroScreen desktop app (Tauri 2): tray icon, settings window, pairing dialog
+crates/punch      hole punching for internet connections: DHT rendezvous, UDP stream
+                  (also built as the Android app's native library)
 android/          phone app: connects, decodes with MediaCodec, sends touch events
 ```
 
@@ -103,6 +105,27 @@ internet. Pairing a new tablet works only on the local network, so strangers
 can't even start it. If the router has no UPnP and the network has no IPv6,
 forward the port by hand or use a VPN such as Tailscale. Mobile carriers that put
 the PC behind their own NAT (CGNAT) block incoming IPv4; IPv6 usually still works.
+
+#### When nothing gets in: hole punching
+
+When neither the local network nor the addresses above answer, the tablet
+punches through both routers, still without any server of ours:
+
+1. The PC and the tablet each leave an encrypted note in the public BitTorrent
+   DHT saying where they can be reached right now. The notes are signed and
+   encrypted with keys derived from the pairing, so nobody else can read them,
+   write them or even tell they belong together.
+2. Both send UDP packets to each other at the same time, so each router sees
+   outgoing traffic and lets the other side's packets in. Every packet carries a
+   MAC from the pairing; anything else is dropped.
+3. A reliable stream over that UDP path carries the usual TLS session, with
+   the PC's pinned certificate and the tablet's device key. The PC treats it as
+   an internet connection: login only, never pairing.
+
+This needs internet access allowed on the PC (it publishes its note only then),
+and it takes 10 to 40 seconds to connect. It works with most home routers and
+mobile hotspots; two networks that both give every destination a different
+port (some carriers and company firewalls) still can't reach each other.
 
 ### Security and pairing
 
@@ -311,9 +334,14 @@ cd crates/desktop && npx @tauri-apps/cli@2 build --bundles nsis   # Windows inst
 Screen capture is Windows-only for now; on Linux the host runs with
 `--source test-pattern`, which is handy for testing the phone app.
 
-Phone app (JDK 17 and the Android SDK, or just open `android/` in Android Studio):
+Phone app (JDK 17 and the Android SDK, or just open `android/` in Android Studio).
+The hole-punching library is Rust; build it first with the Android NDK and
+[cargo-ndk](https://github.com/bbqsrc/cargo-ndk) (without it the app works, minus
+hole punching):
 
 ```
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 \
+  -o android/app/src/main/jniLibs build --release -p androscreen-punch --features jni
 cd android
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ```

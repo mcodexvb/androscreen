@@ -84,6 +84,11 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
             let Ok(peer) = stream.peer_addr() else {
                 continue;
             };
+            // A tablet coming through a punched tunnel arrives from this PC
+            // (see tunnel.rs); it counts as the internet address behind it.
+            let via = peer;
+            let tunneled = ctl.tunnels.lock().unwrap().get(&peer).copied();
+            let peer = tunneled.unwrap_or(peer);
             {
                 let gateways = if args.internet {
                     crate::internet::gateways()
@@ -92,19 +97,29 @@ pub(crate) fn accept_loop(listener: TcpListener, args: &Args, host: &Host, ctl: 
                 };
                 let is_local = |ip: IpAddr| {
                     let ip = ip.to_canonical();
-                    crate::internet::is_local(ip) && !gateways.contains(&ip)
+                    !(tunneled.is_some() && ip == peer.ip())
+                        && crate::internet::is_local(ip)
+                        && !gateways.contains(&ip)
                 };
                 if !admit(&mut per_address.lock().unwrap(), peer.ip(), is_local) {
                     log::warn!("too many connections; closing the one from {peer}");
+                    ctl.tunnels.lock().unwrap().remove(&via);
                     continue;
                 }
             }
-            log::info!("connection from {peer}");
+            let local =
+                tunneled.is_none() && crate::internet::is_local_peer(peer.ip(), args.internet);
+            if tunneled.is_some() {
+                log::info!("connection from {peer} (through a tunnel)");
+            } else {
+                log::info!("connection from {peer}");
+            }
             let (per_address, session) = (&per_address, &session);
             let spawned = std::thread::Builder::new()
                 .name("connection".into())
                 .spawn_scoped(scope, move || {
-                    handle(stream, peer, args, host, ctl, session);
+                    handle(stream, peer, local, args, host, ctl, session);
+                    ctl.tunnels.lock().unwrap().remove(&via);
                     let mut counts = per_address.lock().unwrap();
                     if let Some(n) = counts.get_mut(&peer.ip()) {
                         *n -= 1;
@@ -154,13 +169,14 @@ fn admit(
 fn handle(
     stream: TcpStream,
     peer: std::net::SocketAddr,
+    local: bool,
     args: &Args,
     host: &Host,
     ctl: &Control,
     session: &Mutex<()>,
 ) {
     let mut device = None;
-    let result = serve(stream, args, host, ctl, session, &mut device);
+    let result = serve(stream, local, args, host, ctl, session, &mut device);
     let error = match result {
         Ok(()) => {
             log::info!("phone {peer} disconnected");
@@ -206,6 +222,7 @@ enum Incoming {
 
 fn serve(
     stream: TcpStream,
+    local: bool,
     args: &Args,
     host: &Host,
     ctl: &Control,
@@ -213,11 +230,8 @@ fn serve(
     device_out: &mut Option<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
-    // Tablets reaching the PC from the internet may only log in, never pair.
-    let local = stream
-        .peer_addr()
-        .map(|a| crate::internet::is_local_peer(a.ip(), args.internet))
-        .unwrap_or(false);
+    // Tablets reaching the PC from the internet (`local` false) may only log
+    // in, never pair.
     // A small send buffer: when the network is slow, sending blocks within
     // a fraction of a second instead of seconds of video piling up, and the
     // adaptive quality (adapt.rs) sees it and backs off.
@@ -1218,6 +1232,7 @@ mod tests {
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
+            tunnels: Mutex::new(HashMap::new()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1331,6 +1346,7 @@ mod tests {
             outbox: Mutex::new(Vec::new()),
             streaming: AtomicBool::new(false),
             pairing: Mutex::new(()),
+            tunnels: Mutex::new(HashMap::new()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
