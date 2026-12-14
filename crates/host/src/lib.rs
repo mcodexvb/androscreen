@@ -11,6 +11,8 @@ mod discovery;
 pub mod encoder;
 mod extend;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod hwenc;
 pub mod identity;
 mod ink;
@@ -94,6 +96,10 @@ pub struct Args {
     /// Cap for the longer side of the video, in pixels.
     #[arg(long, default_value_t = 2560)]
     pub max_size: u32,
+
+    /// Convert frames on the CPU even when the GPU could (for troubleshooting).
+    #[arg(long)]
+    pub cpu_convert: bool,
 
     /// Run `adb reverse` so a USB-connected phone can reach this PC.
     #[arg(long)]

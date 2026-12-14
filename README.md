@@ -357,6 +357,15 @@ switches to OpenH264 (software) by itself. Choose it in the PC app under
 **Display > Encoder**, or with `--encoder auto|hardware|software`. The
 Activity page shows which one is in use.
 
+When the hardware encoder sits on the same graphics card as the monitor, the
+picture never leaves the card: the card's video processor scales it and
+converts it to NV12 (BT.601, studio range), the pointer is drawn in by
+touching only the small area under it, and the encoder reads the result
+directly. That saves copying about 8 MB per frame to the CPU and back. If any
+step isn't supported (older drivers, a monitor on another GPU), the CPU path
+below is used by itself; `--cpu-convert` forces it. The log line every five
+seconds shows how long capture and encoding take per frame.
+
 Only what changes is processed: Windows reports which parts of the screen
 changed, and only those rows are read back from the graphics card and
 converted (on several CPU cores, straight into the encoder's NV12 format). A

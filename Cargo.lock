@@ -92,11 +92,11 @@ dependencies = [
 
 [[package]]
 name = "androscreen-camshare"
-version = "0.3.20"
+version = "0.3.21"
 
 [[package]]
 name = "androscreen-desktop"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "androscreen-host",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-host"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "androscreen-camshare",
  "androscreen-protocol",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-protocol"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "serde",
  "serde_json",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-punch"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-vcam"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "androscreen-camshare",
  "windows",

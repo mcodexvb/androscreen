@@ -416,7 +416,14 @@ fn serve(
         extend: virtual_monitor.is_some(),
     });
 
-    let mut encoder = H264Encoder::new(args.encoder, width, height, args.fps, args.bitrate_kbps)?;
+    let mut encoder = make_encoder(
+        args,
+        source.as_ref(),
+        (width, height),
+        args.fps,
+        args.bitrate_kbps,
+        true,
+    )?;
     log::info!("video encoder: {}", encoder.describe());
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
@@ -1003,6 +1010,41 @@ fn read_loop(
     }
 }
 
+/// A new encoder for `size`. When `gpu` and the source keeps its pictures
+/// on a GPU that can do video, frames stay on the GPU (converted there and
+/// read by the hardware encoder); otherwise they go through the CPU.
+fn make_encoder(
+    args: &Args,
+    source: &dyn capture::FrameSource,
+    (w, h): (u32, u32),
+    fps: u32,
+    kbps: u32,
+    gpu: bool,
+) -> Result<H264Encoder> {
+    #[cfg(windows)]
+    if gpu && !args.cpu_convert {
+        if let Some(device) = source.d3d_device() {
+            return H264Encoder::new_gpu(&device, args.encoder, w, h, fps, kbps);
+        }
+    }
+    let _ = (source, gpu);
+    H264Encoder::new(args.encoder, w, h, fps, kbps)
+}
+
+/// Whether the capture now runs on another GPU device than the encoder
+/// reads from (the capture reopened, or another monitor was picked).
+#[cfg(windows)]
+fn device_changed(source: &dyn capture::FrameSource, encoder: &H264Encoder) -> bool {
+    use windows::core::Interface;
+    encoder.takes_textures()
+        && source.d3d_device().as_ref().map(|d| d.as_raw()) != encoder.device().map(|d| d.as_raw())
+}
+
+#[cfg(not(windows))]
+fn device_changed(_: &dyn capture::FrameSource, _: &H264Encoder) -> bool {
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_loop<W: Write>(
     source: &mut Box<dyn capture::FrameSource>,
@@ -1034,9 +1076,19 @@ fn stream_loop<W: Write>(
     let mut last_sent = Instant::now();
     let mut sent_frames: u64 = 0;
     let mut sent_bytes: u64 = 0;
+    // Time spent per stage since the last stats line, to see where a slow
+    // PC loses frames: getting and converting the picture, encoding it.
+    let mut grab_time = Duration::ZERO;
+    let mut encode_time = Duration::ZERO;
     let mut last_stats = Instant::now();
     let mut app: Option<androscreen_protocol::AppContext> = None;
     let mut last_app_check = Instant::now() - APP_CHECK;
+    // GPU path: the last NV12 texture (re-sent on a still screen), and
+    // whether the GPU path failed (then the CPU path is used for good).
+    #[cfg(windows)]
+    let mut texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut gpu_failed = false;
 
     while !closed.load(Ordering::SeqCst) && !ctl.stopping() {
         let tick = Instant::now();
@@ -1130,54 +1182,105 @@ fn stream_loop<W: Write>(
             writer.flush()?;
         }
 
-        let fresh = match source.next_frame(interval)? {
-            Some(frame) => {
-                // The monitor changed resolution: re-fit the stream so the
-                // phone shows the new shape instead of stretching the old one.
-                if (frame.width, frame.height) != source_size || refit {
-                    refit = false;
-                    source_size = (frame.width, frame.height);
-                    let max = stream_max_size(source_size, args.max_size, half_size);
-                    let (nw, nh) = fit_size(source_size, phone, max);
-                    if (nw, nh) != (w, h) {
-                        log::info!(
-                            "screen is now {}x{}; streaming {nw}x{nh}{}",
-                            source_size.0,
-                            source_size.1,
-                            if half_size {
-                                " (half size for a slow network)"
-                            } else {
-                                ""
-                            }
-                        );
-                        *encoder =
-                            H264Encoder::new(args.encoder, nw, nh, adapt.fps(), adapt.kbps())?;
-                        (w, h) = (nw, nh);
-                        yuv = vec![0u8; (w * h * 3 / 2) as usize];
-                        layout = encoder.layout();
-                        full = true;
-                        write_message(
-                            writer,
-                            &Message::StreamConfig(StreamConfig {
-                                protocol_version: PROTOCOL_VERSION,
-                                codec: "h264".into(),
-                                width: w,
-                                height: h,
-                            }),
-                        )?;
+        // The monitor changed resolution (or the capture moved to another
+        // GPU device): re-fit the stream so the phone shows the new shape
+        // instead of stretching the old one.
+        let new_device = device_changed(source.as_ref(), encoder);
+        if source.size() != source_size || refit || new_device {
+            refit = false;
+            source_size = source.size();
+            let max = stream_max_size(source_size, args.max_size, half_size);
+            let (nw, nh) = fit_size(source_size, phone, max);
+            if (nw, nh) != (w, h) || new_device {
+                log::info!(
+                    "screen is now {}x{}; streaming {nw}x{nh}{}",
+                    source_size.0,
+                    source_size.1,
+                    if half_size {
+                        " (half size for a slow network)"
+                    } else {
+                        ""
                     }
+                );
+                *encoder = make_encoder(
+                    args,
+                    source.as_ref(),
+                    (nw, nh),
+                    adapt.fps(),
+                    adapt.kbps(),
+                    !gpu_failed,
+                )?;
+                if (nw, nh) != (w, h) {
+                    (w, h) = (nw, nh);
+                    yuv = vec![0u8; (w * h * 3 / 2) as usize];
+                    write_message(
+                        writer,
+                        &Message::StreamConfig(StreamConfig {
+                            protocol_version: PROTOCOL_VERSION,
+                            codec: "h264".into(),
+                            width: w,
+                            height: h,
+                        }),
+                    )?;
                 }
-                // The encoder may have switched to software mid-stream.
-                if encoder.layout() != layout {
+                layout = encoder.layout();
+                full = true;
+                have_picture = false;
+                #[cfg(windows)]
+                {
+                    texture = None;
+                }
+            }
+        }
+
+        let grab_started = Instant::now();
+        let fresh = if encoder.takes_textures() {
+            #[cfg(windows)]
+            match source.next_texture(interval, (w, h)) {
+                Ok(Some(t)) => {
+                    texture = Some(t);
+                    have_picture = true;
+                    true
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    // The GPU path doesn't work on this PC: go through the
+                    // CPU from now on.
+                    log::warn!("GPU conversion failed ({e:#}); converting on the CPU");
+                    gpu_failed = true;
+                    *encoder = make_encoder(
+                        args,
+                        source.as_ref(),
+                        (w, h),
+                        adapt.fps(),
+                        adapt.kbps(),
+                        false,
+                    )?;
+                    log::info!("video encoder: {}", encoder.describe());
                     layout = encoder.layout();
                     full = true;
+                    have_picture = false;
+                    texture = None;
+                    false
                 }
-                bgra_to_yuv(&frame, w, h, &mut yuv, layout, full);
-                full = false;
-                have_picture = true;
-                true
             }
-            None => false,
+            #[cfg(not(windows))]
+            false
+        } else {
+            match source.next_frame(interval)? {
+                Some(frame) => {
+                    // The encoder may have switched to software mid-stream.
+                    if encoder.layout() != layout {
+                        layout = encoder.layout();
+                        full = true;
+                    }
+                    bgra_to_yuv(&frame, w, h, &mut yuv, layout, full);
+                    full = false;
+                    have_picture = true;
+                    true
+                }
+                None => false,
+            }
         };
         // The monitor may have moved or changed resolution.
         {
@@ -1189,8 +1292,35 @@ fn stream_loop<W: Write>(
             }
         }
 
+        if fresh {
+            // Waiting for the screen to change isn't work; count only frames.
+            grab_time += grab_started.elapsed();
+        }
         if have_picture && !paused && (fresh || last_sent.elapsed() >= IDLE_REFRESH) {
-            let au = encoder.encode(&yuv, layout)?;
+            let encode_started = Instant::now();
+            let au = if encoder.takes_textures() {
+                #[cfg(windows)]
+                match &texture {
+                    Some(t) => {
+                        let au = encoder.encode_texture(t)?;
+                        if !encoder.takes_textures() {
+                            // Fell back to software: the next picture comes
+                            // through the CPU, in full.
+                            layout = encoder.layout();
+                            full = true;
+                            have_picture = false;
+                            texture = None;
+                        }
+                        au
+                    }
+                    None => Vec::new(),
+                }
+                #[cfg(not(windows))]
+                Vec::new()
+            } else {
+                encoder.encode(&yuv, layout)?
+            };
+            encode_time += encode_started.elapsed();
             if !au.is_empty() {
                 let send_started = Instant::now();
                 let pts_us = start.elapsed().as_micros() as u64;
@@ -1280,7 +1410,14 @@ fn stream_loop<W: Write>(
                 sent_frames as f64 / secs,
                 sent_bytes as f64 * 8.0 / 1000.0 / secs,
             );
-            log::info!("{fps:.1} fps, {kbps:.0} kbit/s");
+            let per = |t: Duration| t.as_secs_f64() * 1000.0 / sent_frames.max(1) as f64;
+            log::info!(
+                "{fps:.1} fps, {kbps:.0} kbit/s (per frame: capture {:.1} ms, encode {:.1} ms)",
+                per(grab_time),
+                per(encode_time)
+            );
+            grab_time = Duration::ZERO;
+            encode_time = Duration::ZERO;
             ctl.emit(Event::Stats { fps, kbps });
             sent_frames = 0;
             sent_bytes = 0;

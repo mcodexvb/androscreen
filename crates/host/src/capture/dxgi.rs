@@ -16,9 +16,10 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_MAP_READ_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
@@ -134,6 +135,23 @@ pub struct DesktopDuplication {
     /// last one happened.
     lost_streak: u32,
     last_lost: Option<std::time::Instant>,
+    /// Whether the device was made for video work (GPU conversion and the
+    /// hardware encoder reading textures).
+    video: bool,
+    gpu: Option<Gpu>,
+}
+
+/// The picture kept on the GPU when the encoder reads textures.
+struct Gpu {
+    /// The desktop without the pointer.
+    clean: ID3D11Texture2D,
+    /// `clean` with the pointer; what gets converted.
+    canvas: ID3D11Texture2D,
+    /// Small CPU-visible copy of the area under the pointer.
+    patch: Option<(ID3D11Texture2D, u32, u32)>,
+    convert: Option<crate::gpu::Converter>,
+    /// `clean` holds a picture.
+    valid: bool,
 }
 
 impl DesktopDuplication {
@@ -154,23 +172,41 @@ impl DesktopDuplication {
         };
         log::info!("capturing {}", describe(&info.desc));
 
-        let (device, context) = unsafe {
+        // A device made for video lets the GPU convert and the hardware
+        // encoder read the picture in place; some drivers refuse that flag,
+        // and then the CPU path is used.
+        let create = |flags| unsafe {
             let mut device = None;
             let mut context = None;
             D3D11CreateDevice(
                 &info.adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
             )
-            .context("D3D11CreateDevice")?;
-            (device.unwrap(), context.unwrap())
+            .map(|()| (device.unwrap(), context.unwrap()))
         };
+        let (device, context, video) =
+            match create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
+                Ok((d, c)) => (d, c, true),
+                Err(e) => {
+                    log::info!("no video device on this GPU ({e}); converting on the CPU");
+                    let (d, c) =
+                        create(D3D11_CREATE_DEVICE_BGRA_SUPPORT).context("D3D11CreateDevice")?;
+                    (d, c, false)
+                }
+            };
+        // The encoder uses the device from its own threads.
+        let video = video
+            && device
+                .cast::<ID3D11Multithread>()
+                .map(|m| unsafe { m.SetMultithreadProtected(true) })
+                .is_ok();
         let dup = duplicate(&info.output, &device)?;
         let r = info.desc.DesktopCoordinates;
         let (width, height) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
@@ -196,6 +232,8 @@ impl DesktopDuplication {
             pointer_rows: None,
             lost_streak: 0,
             last_lost: None,
+            video,
+            gpu: None,
         })
     }
 
@@ -474,6 +512,176 @@ impl DesktopDuplication {
     }
 }
 
+impl DesktopDuplication {
+    /// GPU path: keeps the desktop in `gpu.clean`, draws the pointer into
+    /// `gpu.canvas` and returns the next NV12 texture of `dst` size.
+    fn texture(&mut self, timeout: Duration, dst: (u32, u32)) -> Result<Option<ID3D11Texture2D>> {
+        if self.gpu.is_none() {
+            let size = (self.width, self.height);
+            self.gpu = Some(Gpu {
+                clean: crate::gpu::bgra_texture(&self.device, size)?,
+                canvas: crate::gpu::bgra_texture(&self.device, size)?,
+                patch: None,
+                convert: None,
+                valid: false,
+            });
+        }
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        let acquired = unsafe {
+            self.dup
+                .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut resource)
+        };
+        match acquired {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                self.reopen()?;
+                return Ok(None);
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("AcquireNextFrame")),
+        }
+        let gpu = self.gpu.as_mut().unwrap();
+        let changed = info.LastPresentTime != 0 || !gpu.valid;
+        let copied = match (&resource, changed) {
+            (Some(res), true) => res
+                .cast::<ID3D11Texture2D>()
+                .map(|tex| unsafe { self.context.CopyResource(&gpu.clean, &tex) })
+                .map_err(anyhow::Error::from),
+            _ => Ok(()),
+        };
+        drop(resource);
+        let pointer_changed = self.update_pointer(&info);
+        unsafe {
+            let _ = self.dup.ReleaseFrame();
+        }
+        copied?;
+        let gpu = self.gpu.as_mut().unwrap();
+        if changed {
+            gpu.valid = true;
+            // The CPU copy is now out of date; it starts over if used again.
+            self.has_frame = false;
+        }
+        if !gpu.valid || !(changed || pointer_changed) {
+            return Ok(None);
+        }
+        self.draw_pointer_gpu()?;
+        let gpu = self.gpu.as_mut().unwrap();
+        if gpu.convert.as_ref().map(|c| c.dst) != Some(dst) {
+            gpu.convert = None;
+            gpu.convert = Some(crate::gpu::Converter::new(
+                &self.device,
+                &self.context,
+                &gpu.canvas,
+                dst,
+            )?);
+        }
+        gpu.convert.as_mut().unwrap().convert().map(Some)
+    }
+
+    /// `canvas` = `clean` plus the pointer. Only the small area under the
+    /// pointer goes through the CPU, where `cursor::draw` handles every
+    /// kind of pointer (including the ones that invert what is below).
+    fn draw_pointer_gpu(&mut self) -> Result<()> {
+        let gpu = self.gpu.as_mut().unwrap();
+        unsafe { self.context.CopyResource(&gpu.canvas, &gpu.clean) };
+        let (Some(shape), Some((x, y))) = (&self.pointer_shape, self.pointer_at) else {
+            return Ok(());
+        };
+        let (w, h) = (self.width as i32, self.height as i32);
+        let (x0, y0) = (x.clamp(0, w), y.clamp(0, h));
+        let x1 = (x + shape.width as i32).clamp(0, w);
+        let y1 = (y + shape.visible_height() as i32).clamp(0, h);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let (pw, ph) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if gpu.patch.as_ref().is_none_or(|p| p.1 < pw || p.2 < ph) {
+            let size = (pw.max(64), ph.max(64));
+            gpu.patch = Some((
+                crate::gpu::staging_texture(&self.device, size, true)?,
+                size.0,
+                size.1,
+            ));
+        }
+        let patch = &gpu.patch.as_ref().unwrap().0;
+        let area = D3D11_BOX {
+            left: x0 as u32,
+            top: y0 as u32,
+            front: 0,
+            right: x1 as u32,
+            bottom: y1 as u32,
+            back: 1,
+        };
+        unsafe {
+            self.context
+                .CopySubresourceRegion(patch, 0, 0, 0, 0, &gpu.clean, 0, Some(&area));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(patch, 0, D3D11_MAP_READ_WRITE, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let row = pw as usize * 4;
+            let base = mapped.pData as *mut u8;
+            let mut pixels = vec![0u8; row * ph as usize];
+            for r in 0..ph as usize {
+                std::ptr::copy_nonoverlapping(
+                    base.add(r * pitch),
+                    pixels[r * row..].as_mut_ptr(),
+                    row,
+                );
+            }
+            cursor::draw(shape, x - x0, y - y0, &mut pixels, pw, ph);
+            for r in 0..ph as usize {
+                std::ptr::copy_nonoverlapping(pixels[r * row..].as_ptr(), base.add(r * pitch), row);
+            }
+            self.context.Unmap(patch, 0);
+            let from = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: pw,
+                bottom: ph,
+                back: 1,
+            };
+            self.context.CopySubresourceRegion(
+                &gpu.canvas,
+                0,
+                x0 as u32,
+                y0 as u32,
+                0,
+                patch,
+                0,
+                Some(&from),
+            );
+        }
+        Ok(())
+    }
+
+    /// The desktop picture read back from the GPU, for screenshots.
+    fn gpu_snapshot(&self) -> Option<Vec<u8>> {
+        let gpu = self.gpu.as_ref().filter(|g| g.valid)?;
+        let staging =
+            crate::gpu::staging_texture(&self.device, (self.width, self.height), false).ok()?;
+        unsafe {
+            self.context.CopyResource(&staging, &gpu.clean);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            let row = self.width as usize * 4;
+            let pitch = mapped.RowPitch as usize;
+            let src =
+                std::slice::from_raw_parts(mapped.pData as *const u8, pitch * self.height as usize);
+            let mut out = vec![0u8; row * self.height as usize];
+            for y in 0..self.height as usize {
+                out[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch..y * pitch + row]);
+            }
+            self.context.Unmap(&staging, 0);
+            Some(out)
+        }
+    }
+}
+
 fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputDuplication> {
     unsafe {
         let output1: IDXGIOutput1 = output.cast()?;
@@ -490,8 +698,23 @@ impl FrameSource for DesktopDuplication {
     }
 
     fn snapshot(&self) -> Option<(Vec<u8>, u32, u32)> {
-        self.has_frame
-            .then(|| (self.buf.clone(), self.width, self.height))
+        if self.has_frame {
+            return Some((self.buf.clone(), self.width, self.height));
+        }
+        self.gpu_snapshot()
+            .map(|pixels| (pixels, self.width, self.height))
+    }
+
+    fn d3d_device(&self) -> Option<ID3D11Device> {
+        self.video.then(|| self.device.clone())
+    }
+
+    fn next_texture(
+        &mut self,
+        timeout: Duration,
+        dst: (u32, u32),
+    ) -> Result<Option<ID3D11Texture2D>> {
+        self.texture(timeout, dst)
     }
 
     fn desktop_rect(&self) -> Option<Rect> {

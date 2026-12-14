@@ -73,6 +73,77 @@ impl H264Encoder {
         Ok(e)
     }
 
+    /// Like `new`, but on Windows first tries a hardware encoder that reads
+    /// NV12 textures on `device` (the capture's GPU), so frames stay on the
+    /// GPU. Falls back to `new` when that isn't possible.
+    #[cfg(windows)]
+    pub fn new_gpu(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        kind: EncoderKind,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self> {
+        if kind != EncoderKind::Software {
+            match crate::hwenc::HwEncoder::new_d3d(device, width, height, fps, bitrate_kbps) {
+                Ok(h) => {
+                    return Ok(Self {
+                        hw: Some(h),
+                        soft: None,
+                        width,
+                        height,
+                        fps,
+                        kbps: bitrate_kbps,
+                        scratch: Vec::new(),
+                    })
+                }
+                Err(e) => log::info!("GPU textures can't go straight to the encoder ({e:#})"),
+            }
+        }
+        Self::new(kind, width, height, fps, bitrate_kbps)
+    }
+
+    /// Whether frames go in as GPU textures (`encode_texture`).
+    pub fn takes_textures(&self) -> bool {
+        #[cfg(windows)]
+        return self.hw.as_ref().is_some_and(|h| h.takes_textures());
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// The GPU device textures must come from.
+    #[cfg(windows)]
+    pub fn device(&self) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        self.hw.as_ref().and_then(|h| h.device())
+    }
+
+    /// Encodes an NV12 texture. If the hardware encoder fails, switches to
+    /// software and returns nothing; frames must then come from the CPU.
+    #[cfg(windows)]
+    pub fn encode_texture(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) -> Result<Vec<u8>> {
+        let Some(hw) = &mut self.hw else {
+            anyhow::bail!("no texture encoder");
+        };
+        match hw.encode_texture(texture) {
+            Ok(au) => Ok(au),
+            Err(e) => {
+                log::warn!("hardware encoder failed ({e:#}); switching to software");
+                self.hw = None;
+                self.soft = Some(SoftEncoder::new(
+                    self.width,
+                    self.height,
+                    self.fps,
+                    self.kbps,
+                )?);
+                Ok(Vec::new())
+            }
+        }
+    }
+
     pub fn is_hardware(&self) -> bool {
         #[cfg(windows)]
         return self.hw.is_some();
@@ -84,7 +155,15 @@ impl H264Encoder {
     pub fn describe(&self) -> String {
         #[cfg(windows)]
         if let Some(h) = &self.hw {
-            return format!("hardware ({})", h.name);
+            return format!(
+                "hardware ({}){}",
+                h.name,
+                if h.takes_textures() {
+                    ", GPU conversion"
+                } else {
+                    ""
+                }
+            );
         }
         "software (OpenH264)".into()
     }

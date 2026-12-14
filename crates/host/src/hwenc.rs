@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use windows::core::{Interface, GUID};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
@@ -35,6 +36,13 @@ pub struct HwEncoder {
     sequence_header: Vec<u8>,
     pub name: String,
     started: bool,
+    /// Set when the encoder reads GPU textures (see `new_d3d`).
+    d3d: Option<D3d>,
+}
+
+struct D3d {
+    device: ID3D11Device,
+    _manager: IMFDXGIDeviceManager,
 }
 
 // The MFT is only used from the thread that streams.
@@ -68,6 +76,46 @@ impl HwEncoder {
     /// both an Intel and an NVIDIA or AMD one) and keeps the first that
     /// accepts the settings and passes a test frame.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self> {
+        Self::open(width, height, fps, bitrate_kbps, None)
+    }
+
+    /// Like `new`, but the encoder reads NV12 textures on `device` (see
+    /// `encode_texture`), so frames never go through the CPU. Fails if no
+    /// encoder on that GPU can do it.
+    pub fn new_d3d(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self> {
+        startup()?;
+        let mut token = 0u32;
+        let mut manager = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }
+            .context("MFCreateDXGIDeviceManager")?;
+        let manager = manager.context("no device manager")?;
+        unsafe { manager.ResetDevice(device, token) }
+            .context("IMFDXGIDeviceManager::ResetDevice")?;
+        Self::open(
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            Some(D3d {
+                device: device.clone(),
+                _manager: manager,
+            }),
+        )
+    }
+
+    fn open(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        d3d: Option<D3d>,
+    ) -> Result<Self> {
         startup()?;
         let mut last = anyhow!("this PC has no hardware H.264 encoder");
         for (activate, name) in list_encoders()? {
@@ -79,7 +127,11 @@ impl HwEncoder {
                     continue;
                 }
             };
-            let tried = Self::configure(mft, name.clone(), width, height, fps, bitrate_kbps)
+            let d3d = d3d.as_ref().map(|d| D3d {
+                device: d.device.clone(),
+                _manager: d._manager.clone(),
+            });
+            let tried = Self::configure(mft, name.clone(), width, height, fps, bitrate_kbps, d3d)
                 .and_then(|mut enc| enc.self_test().map(|()| enc));
             match tried {
                 Ok(enc) => return Ok(enc),
@@ -99,9 +151,20 @@ impl HwEncoder {
         let (w, h) = (self.width as usize, self.height as usize);
         let mut frame = vec![128u8; w * h * 3 / 2];
         frame[..w * h].fill(60);
+        let texture = match &self.d3d {
+            Some(d) => Some(crate::gpu::nv12_texture(
+                &d.device,
+                (self.width, self.height),
+                Some(60),
+            )?),
+            None => None,
+        };
         let mut got = Vec::new();
         for _ in 0..6 {
-            got.extend(self.encode(&frame)?);
+            got.extend(match &texture {
+                Some(t) => self.encode_texture(t)?,
+                None => self.encode(&frame)?,
+            });
             if has_idr(&got) {
                 // Drop any test output still on its way, then start the
                 // real stream with a fresh keyframe.
@@ -124,6 +187,7 @@ impl HwEncoder {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        d3d: Option<D3d>,
     ) -> Result<Self> {
         unsafe {
             let attrs = mft.GetAttributes().context("encoder attributes")?;
@@ -133,6 +197,15 @@ impl HwEncoder {
             }
             attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            if let Some(d) = &d3d {
+                if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                    bail!("{name} can't read GPU textures");
+                }
+                // Fails when the encoder belongs to another GPU than the
+                // one showing this monitor.
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, d._manager.as_raw() as usize)
+                    .with_context(|| format!("{name} refused this GPU"))?;
+            }
 
             let codec = mft.cast::<ICodecAPI>().ok();
             let set = |api: &GUID, v: VARIANT| {
@@ -176,7 +249,9 @@ impl HwEncoder {
             inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             // Rows are packed (stride = width); chroma follows the last luma row.
-            inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
+            if d3d.is_none() {
+                inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
+            }
             mft.SetInputType(0, &inp, 0)
                 .with_context(|| format!("{name}: NV12 {width}x{height} input"))?;
 
@@ -196,7 +271,12 @@ impl HwEncoder {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             log::info!(
-                "hardware encoder: {name}, {width}x{height} {fps} fps {bitrate_kbps} kbit/s"
+                "hardware encoder: {name}, {width}x{height} {fps} fps {bitrate_kbps} kbit/s{}",
+                if d3d.is_some() {
+                    ", reading GPU textures"
+                } else {
+                    ""
+                }
             );
             Ok(Self {
                 mft,
@@ -212,6 +292,7 @@ impl HwEncoder {
                 sequence_header,
                 name,
                 started: true,
+                d3d,
             })
         }
     }
@@ -315,6 +396,39 @@ impl HwEncoder {
     /// Encodes one NV12 frame; returns Annex-B data (possibly empty while
     /// the encoder is still working on it; it then comes with the next call).
     pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>> {
+        self.submit(|| unsafe {
+            let buffer = MFCreateMemoryBuffer(nv12.len() as u32)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(nv12.len() as u32)?;
+            Ok(buffer)
+        })
+    }
+
+    /// Whether this encoder takes GPU textures (`encode_texture`).
+    pub fn takes_textures(&self) -> bool {
+        self.d3d.is_some()
+    }
+
+    /// The device the encoder reads textures from.
+    pub fn device(&self) -> Option<&ID3D11Device> {
+        self.d3d.as_ref().map(|d| &d.device)
+    }
+
+    /// Encodes one NV12 texture (only for encoders made with `new_d3d`).
+    pub fn encode_texture(&mut self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
+        if self.d3d.is_none() {
+            bail!("this encoder doesn't take textures");
+        }
+        self.submit(|| unsafe {
+            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+                .context("MFCreateDXGISurfaceBuffer")
+        })
+    }
+
+    fn submit(&mut self, buffer: impl FnOnce() -> Result<IMFMediaBuffer>) -> Result<Vec<u8>> {
         if !self.started {
             bail!("encoder stopped");
         }
@@ -334,12 +448,7 @@ impl HwEncoder {
         }
         self.need_input -= 1;
         unsafe {
-            let buffer = MFCreateMemoryBuffer(nv12.len() as u32)?;
-            let mut ptr = std::ptr::null_mut();
-            buffer.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(nv12.len() as u32)?;
+            let buffer = buffer()?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             let t = self.frame as i64 * 10_000_000 / self.fps.max(1) as i64;

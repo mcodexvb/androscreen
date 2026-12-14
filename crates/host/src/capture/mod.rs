@@ -31,6 +31,25 @@ pub trait FrameSource {
     fn snapshot(&self) -> Option<(Vec<u8>, u32, u32)> {
         None
     }
+
+    /// The GPU device the pictures live on, when it can do video work
+    /// (GPU conversion and a hardware encoder that reads textures).
+    #[cfg(windows)]
+    fn d3d_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        None
+    }
+
+    /// Like `next_frame`, but the picture stays on the GPU: scaled and
+    /// converted to an NV12 texture of `dst` size (pointer included).
+    /// Only for sources that have a `d3d_device`.
+    #[cfg(windows)]
+    fn next_texture(
+        &mut self,
+        _timeout: Duration,
+        _dst: (u32, u32),
+    ) -> Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
+        anyhow::bail!("this source has no GPU pictures")
+    }
 }
 
 /// Opens the source picked on the command line. `device` overrides the
