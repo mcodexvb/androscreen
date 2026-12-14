@@ -971,7 +971,21 @@ fn main() {
             } else {
                 refresh_tray(app.handle());
             }
-            if !start_hidden {
+            // Set the logo on the window explicitly, so the taskbar button
+            // never falls back to a blank icon.
+            if let (Some(w), Some(icon)) = (
+                app.get_webview_window("main"),
+                app.default_window_icon().cloned(),
+            ) {
+                let _ = w.set_icon(icon);
+            }
+            if start_hidden {
+                // Started with Windows: on the taskbar, but out of the way.
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.minimize();
+                    let _ = w.show();
+                }
+            } else {
                 show_window(app.handle());
             }
             let handle = app.handle().clone();
@@ -982,11 +996,14 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window keeps AndroScreen running in the tray.
+            // Closing the window keeps AndroScreen running: minimized, so it
+            // stays on the taskbar (Windows often tucks new tray icons away
+            // under the ^ arrow, where people don't find them). Quit is in
+            // the tray menu.
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = window.hide();
+                    let _ = window.minimize();
                 }
                 // Files dropped on the window go to the phone.
                 tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
