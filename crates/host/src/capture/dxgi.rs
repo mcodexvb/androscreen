@@ -258,9 +258,7 @@ impl DesktopDuplication {
         // Locked (Win+L) or on another secure screen: a normal app can't
         // capture that. Keep the session and wait for the unlock instead of
         // giving up, so the picture comes back by itself.
-        if input_desktop_is_secure()
-            && !super::ON_SECURE_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if pc_locked() && !super::ON_SECURE_DESKTOP.load(std::sync::atomic::Ordering::Relaxed) {
             if !self.locked {
                 log::info!("the PC is locked; waiting for it to be unlocked");
                 self.locked = true;
@@ -816,6 +814,25 @@ impl FrameSource for DesktopDuplication {
 
 /// Whether the desktop that gets input is the lock screen (or UAC's secure
 /// desktop): a normal process can't open it, or it isn't called "Default".
+/// Whether this PC's session is locked (Win+L) or on another secure
+/// desktop. Windows' own session state is the reliable part: on Windows 10
+/// the input desktop can look like the normal one again a moment after
+/// locking, while capture is still refused.
+pub fn pc_locked() -> bool {
+    if input_desktop_is_secure() {
+        return true;
+    }
+    let mut session = 0u32;
+    let ok = unsafe {
+        windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            std::process::id(),
+            &mut session,
+        )
+    }
+    .is_ok();
+    ok && crate::unlock::service::session_locked(session)
+}
+
 pub fn input_desktop_is_secure() -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::StationsAndDesktops::{

@@ -95,7 +95,7 @@ fn open_screen(display: usize, device: Option<&str>) -> Result<Box<dyn FrameSour
         // Connected while the PC is locked: nothing can be captured until
         // the unlock, so wait for it (and offer unlocking from the tablet)
         // instead of failing the connection.
-        Err(e) if dxgi::input_desktop_is_secure() => {
+        Err(e) if dxgi::pc_locked() => {
             log::info!("the PC is locked; the picture starts after the unlock ({e:#})");
             Ok(Box::new(WhenUnlocked {
                 target,
@@ -118,7 +118,7 @@ struct WhenUnlocked {
 impl WhenUnlocked {
     fn ready(&mut self, timeout: Duration) -> Option<&mut dxgi::DesktopDuplication> {
         if self.inner.is_none() {
-            if dxgi::input_desktop_is_secure() {
+            if dxgi::pc_locked() {
                 std::thread::sleep(timeout.min(Duration::from_millis(500)));
                 return None;
             }
