@@ -132,9 +132,10 @@ class StreamClient(
     fun sendPrivacy(on: Boolean) = send(Protocol.PRIVACY, byteArrayOf(if (on) 1 else 0))
 
     /** Ask the PC for its sound (or to stop sending it). */
-    fun sendPcSound(on: Boolean) {
+    fun sendPcSound(on: Boolean, mutePc: Boolean = false) {
         if (!on) { pcSound?.stop(); pcSound = null }
-        send(Protocol.PC_AUDIO_STATE, JSONObject().put("on", on).toString().toByteArray(Charsets.UTF_8))
+        val state = JSONObject().put("on", on).put("mute_pc", on && mutePc)
+        send(Protocol.PC_AUDIO_STATE, state.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun stop() {

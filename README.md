@@ -247,8 +247,20 @@ The tablet knows which app is in front on the PC (only the program's name and ty
 Quick menu > **PC sound** plays what the PC plays on the tablet (handy for
 videos and presentations). The PC records its own output (nothing to install)
 and sends AAC at 128 kbit/s; the tablet drops sound that falls behind so it
-stays in step with the picture. The setting is remembered. The PC keeps
-playing through its own speakers too; mute them on the PC if you like.
+stays in step with the picture. The setting is remembered. With **Sound only
+here** on (the default), the PC's own speakers are muted while the sound plays
+on the tablet and turned back on when it stops or the tablet disconnects. (A
+few audio drivers also silence the recording when muted; then turn Sound only
+here off.)
+
+### Media keys and volume buttons
+
+Quick menu > **Media** has the PC's volume (down, mute, up) and its player
+keys (previous, play/pause, next); they work with any player that reacts to
+keyboard media keys. While the app is open, the tablet's own **volume
+buttons** turn the PC's volume, unless the PC's sound plays only on the
+tablet: then they change the tablet's volume as usual. **Volume buttons → PC**
+turns that off. In presentation mode they still change slides.
 
 ### Privacy mode
 

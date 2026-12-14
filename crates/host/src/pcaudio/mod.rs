@@ -9,6 +9,8 @@
 use androscreen_protocol::Message;
 
 #[cfg(windows)]
+pub mod speakers;
+#[cfg(windows)]
 mod windows;
 
 /// Bitrate of the AAC stream.

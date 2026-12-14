@@ -520,6 +520,13 @@ pub enum Key {
     F11 = 24,
     F12 = 25,
     Space = 26,
+    /// Media keys: the PC's volume and its music/video player.
+    VolumeUp = 27,
+    VolumeDown = 28,
+    VolumeMute = 29,
+    PlayPause = 30,
+    NextTrack = 31,
+    PrevTrack = 32,
 }
 
 impl Key {
@@ -552,6 +559,12 @@ impl Key {
             24 => F11,
             25 => F12,
             26 => Space,
+            27 => VolumeUp,
+            28 => VolumeDown,
+            29 => VolumeMute,
+            30 => PlayPause,
+            31 => NextTrack,
+            32 => PrevTrack,
             _ => return None,
         })
     }
@@ -695,6 +708,9 @@ pub struct CaptureState {
     pub rate: u32,
     #[serde(default)]
     pub channels: u32,
+    /// PC sound: mute the PC's own speakers while it plays on the tablet.
+    #[serde(default)]
+    pub mute_pc: bool,
 }
 
 /// Announces a file the sender is about to send.
@@ -1278,5 +1294,20 @@ mod tests {
         let mut buf = vec![msg_type::VIDEO];
         buf.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(read_message(&mut io::Cursor::new(buf)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod media_key_tests {
+    use super::*;
+
+    #[test]
+    fn media_keys_round_trip() {
+        for k in 27..=32u8 {
+            let key = Key::from_u8(k).unwrap();
+            let (t, p) = Message::Key(key).type_and_payload().unwrap();
+            assert_eq!(Message::parse(t, &p).unwrap(), Message::Key(key));
+        }
+        assert!(Key::from_u8(33).is_none());
     }
 }

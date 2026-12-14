@@ -830,6 +830,9 @@ fn read_loop(
     let mut privacy: Option<crate::privacy::Privacy> = None;
     // The PC's sound, while the tablet wants it.
     let mut pc_audio: Option<crate::pcaudio::PcAudio> = None;
+    // The PC's speakers, muted while its sound plays only on the tablet.
+    #[cfg(windows)]
+    let mut muted: Option<crate::pcaudio::speakers::MutedSpeakers> = None;
     let audio_tx = std::sync::Mutex::new(tx.clone());
     let audio_tx = Arc::new(audio_tx);
     loop {
@@ -998,6 +1001,18 @@ fn read_loop(
                 Err(e) => Incoming::Notice(format!("Privacy mode didn't start: {e}")),
             },
             Message::PcAudioState(s) => {
+                #[cfg(windows)]
+                if !(s.on && s.mute_pc && perms.sound()) {
+                    muted = None;
+                } else if muted.is_none() {
+                    muted = match crate::pcaudio::speakers::MutedSpeakers::mute() {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            log::warn!("could not mute the PC speakers: {e:#}");
+                            None
+                        }
+                    };
+                }
                 if s.on && !perms.sound() {
                     pc_audio = None;
                     if tx

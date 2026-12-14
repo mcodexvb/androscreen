@@ -119,6 +119,13 @@ object Protocol {
     /** F1..F12 are 14..25. */
     const val KEY_F1 = 14
     const val KEY_SPACE = 26
+    /** Media keys: the PC's volume and its music/video player. */
+    const val KEY_VOLUME_UP = 27
+    const val KEY_VOLUME_DOWN = 28
+    const val KEY_VOLUME_MUTE = 29
+    const val KEY_PLAY_PAUSE = 30
+    const val KEY_NEXT_TRACK = 31
+    const val KEY_PREV_TRACK = 32
 
     const val MOD_CTRL = 1
     const val MOD_ALT = 2

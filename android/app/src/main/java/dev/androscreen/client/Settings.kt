@@ -104,6 +104,16 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("pc_sound", false)
         set(v) = prefs.edit().putBoolean("pc_sound", v).apply()
 
+    /** While the PC's sound plays here, mute the PC's own speakers. */
+    var mutePcSpeakers: Boolean
+        get() = prefs.getBoolean("mute_pc_speakers", true)
+        set(v) = prefs.edit().putBoolean("mute_pc_speakers", v).apply()
+
+    /** The tablet's volume buttons change the PC's volume while the app is open. */
+    var volumeKeysToPc: Boolean
+        get() = prefs.getBoolean("volume_keys_pc", true)
+        set(v) = prefs.edit().putBoolean("volume_keys_pc", v).apply()
+
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
         set(v) = prefs.edit().putBoolean("auto_reconnect", v).apply()

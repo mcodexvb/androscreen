@@ -352,6 +352,17 @@ class MainActivity : Activity(), Session.Ui {
                 shortcut("Task Manager", ctrl or Protocol.MOD_SHIFT, Protocol.KEY_ESCAPE),
                 shortcut("Close window", Protocol.MOD_ALT, Protocol.KEY_F1 + 3),
             )),
+            QuickMenu.Section("Media", listOf(
+                QuickMenu.Item("Vol −") { Session.mediaKey(Protocol.KEY_VOLUME_DOWN) },
+                QuickMenu.Item("Mute") { Session.mediaKey(Protocol.KEY_VOLUME_MUTE) },
+                QuickMenu.Item("Vol +") { Session.mediaKey(Protocol.KEY_VOLUME_UP) },
+                QuickMenu.Item("⏮") { Session.mediaKey(Protocol.KEY_PREV_TRACK) },
+                QuickMenu.Item("Play / pause") { Session.mediaKey(Protocol.KEY_PLAY_PAUSE) },
+                QuickMenu.Item("⏭") { Session.mediaKey(Protocol.KEY_NEXT_TRACK) },
+                QuickMenu.Item("Volume buttons → PC", { Session.volumeKeysToPc }) {
+                    Session.setVolumeKeysToPc(!Session.volumeKeysToPc)
+                },
+            )),
             QuickMenu.Section("Share", listOf(
                 QuickMenu.Item("Send clipboard") { Session.clipboardToPc(force = true) },
                 QuickMenu.Item("Screenshot") {
@@ -367,6 +378,9 @@ class MainActivity : Activity(), Session.Ui {
                 },
                 QuickMenu.Item("PC sound", { Session.pcSoundOn }) {
                     Session.setPcSound(!Session.pcSoundOn)
+                },
+                QuickMenu.Item("Sound only here", { Session.mutePcSpeakers }) {
+                    Session.setMutePcSpeakers(!Session.mutePcSpeakers)
                 },
                 QuickMenu.Item("Privacy mode", { Session.privacyOn }) {
                     Session.setPrivacy(!Session.privacyOn)
@@ -1322,6 +1336,14 @@ class MainActivity : Activity(), Session.Ui {
             // The volume keys work as a clicker: down = next slide, up = back.
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 slide(if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) Presenter.Action.NEXT else Presenter.Action.BACK)
+            }
+            return true
+        }
+        if (!inPip && Session.volumeKeysGoToPc &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            // The tablet's volume buttons turn the PC's volume (held: keeps going).
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                Session.mediaKey(if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) Protocol.KEY_VOLUME_UP else Protocol.KEY_VOLUME_DOWN)
             }
             return true
         }

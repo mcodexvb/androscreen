@@ -136,8 +136,34 @@ object Session {
 
     fun setPcSound(on: Boolean) {
         settings.pcSound = on
-        client?.sendPcSound(on)
+        client?.sendPcSound(on, settings.mutePcSpeakers)
         ui?.onStateChanged()
+    }
+
+    /** Sound only here: the PC's own speakers stay quiet while it plays on the tablet. */
+    val mutePcSpeakers: Boolean get() = settings.mutePcSpeakers
+
+    fun setMutePcSpeakers(on: Boolean) {
+        settings.mutePcSpeakers = on
+        if (settings.pcSound) client?.sendPcSound(true, on)
+        ui?.onStateChanged()
+    }
+
+    val volumeKeysToPc: Boolean get() = settings.volumeKeysToPc
+
+    fun setVolumeKeysToPc(on: Boolean) {
+        settings.volumeKeysToPc = on
+        ui?.onStateChanged()
+    }
+
+    /** The tablet's volume buttons go to the PC, unless the sound plays only here. */
+    val volumeKeysGoToPc: Boolean
+        get() = settings.volumeKeysToPc && state == State.STREAMING &&
+            !(settings.pcSound && settings.mutePcSpeakers)
+
+    /** Presses a media key on the PC (volume, play/pause, next, previous). */
+    fun mediaKey(key: Int) {
+        client?.sendKey(key)
     }
 
     /** Call only with the CAMERA permission granted, while the app is on screen. */
@@ -434,7 +460,7 @@ object Session {
             }
         }
         if (state != State.STREAMING) {
-            if (settings.pcSound) c?.sendPcSound(true)
+            if (settings.pcSound) c?.sendPcSound(true, settings.mutePcSpeakers)
             // A reconnect brings privacy mode back; a new session starts without it.
             if (privacyOn) c?.sendPrivacy(true)
             setState(State.STREAMING)
