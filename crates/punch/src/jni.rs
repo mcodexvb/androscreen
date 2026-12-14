@@ -30,6 +30,12 @@ fn dht() -> anyhow::Result<Arc<Rendezvous>> {
 }
 
 fn connect(token: &str, timeout: Duration) -> anyhow::Result<u16> {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("AndroScreenPunch"),
+    );
     let rv = dht()?;
     let t = crate::tablet::connect(&rv, token, timeout)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;

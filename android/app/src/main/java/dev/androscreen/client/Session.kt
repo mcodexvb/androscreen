@@ -412,6 +412,21 @@ object Session {
             else -> "Connection lost: ${error.message ?: error.javaClass.simpleName}"
         }
         Log.i(TAG, "session ended: $reason")
+        // A paired PC's internet address didn't let us in directly (no
+        // forwarded port): punch through instead.
+        val t = target
+        val fp = t?.fingerprint
+        if (t != null && !t.tunnel && !streamed && attempt == 0 && error != null &&
+            error !is HostClosedException && fp != null && paired.get(fp) != null &&
+            !Networks.isLocalAddress(t.first)
+        ) {
+            val name = settings.lastPc?.takeIf { it.fingerprint == fp }?.name ?: t.first
+            Log.i(TAG, "direct internet connection failed; trying hole punching")
+            target = Target(name, 0, t.info, fp, tunnel = true)
+            message = "Reaching $name through the internet…"
+            start()
+            return
+        }
         val retryable = error != null && error !is HostClosedException && error !is SetupException
         val wasWorking = streamed || state == State.RECONNECTING
         if (settings.autoReconnect && retryable && wasWorking) {

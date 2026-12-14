@@ -781,7 +781,15 @@ class MainActivity : Activity(), Session.Ui {
         row.addView(button("Connect", ACCENT) {
             settings.manualAddress = hostField.text.toString().trim()
             val (h, p) = parseAddress(hostField.text.toString())
-            connect(h, p)
+            // An internet address of the paired PC: if it doesn't answer
+            // directly, fall back to hole punching like "Connect to <PC>".
+            val last = settings.lastPc
+            val fp = last?.fingerprint
+            if (!Networks.isLocalAddress(h) && fp != null && paired.get(fp) != null) {
+                reachAndConnect(last.name, emptyList(), listOf(QrLink.Endpoint(h, p)), fp)
+            } else {
+                connect(h, p)
+            }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(44f)).apply { marginStart = px(8f) })
         panel.addView(row, spaced(top = 4f))
 
@@ -1004,7 +1012,8 @@ class MainActivity : Activity(), Session.Ui {
                     }
                     status.setTextColor(Color.rgb(252, 165, 165))
                 } else if (Session.state == Session.State.IDLE) {
-                    hostField.setText(pick.host)
+                    // Keep the box for the local address.
+                    if (pick in local) hostField.setText(pick.host)
                     connect(pick.host, pick.port, fingerprint)
                 }
             }

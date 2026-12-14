@@ -65,6 +65,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "android_log-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+
+[[package]]
+name = "android_logger"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbb4e440d04be07da1f1bf44fb4495ebd58669372fe0cffa6e48595ac5bd88a3"
+dependencies = [
+ "android_log-sys",
+ "env_filter 0.1.4",
+ "log",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -75,11 +92,11 @@ dependencies = [
 
 [[package]]
 name = "androscreen-camshare"
-version = "0.3.14"
+version = "0.3.15"
 
 [[package]]
 name = "androscreen-desktop"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "androscreen-host",
  "anyhow",
@@ -99,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-host"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "androscreen-camshare",
  "androscreen-protocol",
@@ -130,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-protocol"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -139,8 +156,9 @@ dependencies = [
 
 [[package]]
 name = "androscreen-punch"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
+ "android_logger",
  "anyhow",
  "chacha20poly1305",
  "getrandom 0.3.4",
@@ -155,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "androscreen-vcam"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "androscreen-camshare",
  "windows",
@@ -1481,6 +1499,15 @@ dependencies = [
 
 [[package]]
 name = "env_filter"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "env_filter"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
@@ -1497,7 +1524,7 @@ checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
 dependencies = [
  "anstream",
  "anstyle",
- "env_filter",
+ "env_filter 2.1.0",
  "jiff",
  "log",
 ]

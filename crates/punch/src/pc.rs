@@ -165,7 +165,7 @@ fn run(
                 .spawn(move || {
                     // Opening our side of the hole; the hub opens the stream
                     // as soon as the tablet's probe or answer gets through.
-                    if let Err(e) = h.punch(&tok, req.conn, &targets, Duration::from_secs(20)) {
+                    if let Err(e) = h.punch(&tok, req.conn, &targets, Duration::from_secs(30)) {
                         log::info!("tunnel {}: {e:#}", req.conn);
                     }
                 });

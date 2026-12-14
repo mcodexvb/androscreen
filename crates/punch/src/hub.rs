@@ -190,11 +190,24 @@ impl Hub {
             .punches
             .insert((tag, conn), tx);
         let deadline = std::time::Instant::now() + timeout;
+        let mut round = 0usize;
         let result = loop {
             let probe = probe_packet(tag, conn, self.shared.role, Kind::Probe).encode(&key);
             for t in targets {
                 let _ = self.shared.sock.send_to(&probe, t);
             }
+            // Mobile carriers often give each destination its own port,
+            // usually close to the one STUN saw. Probing the ports around
+            // it finds the one the other side's NAT opened toward us.
+            for t in targets.iter().filter(|t| t.is_ipv4()) {
+                for port in spray_ports(t.port(), round) {
+                    let _ = self
+                        .shared
+                        .sock
+                        .send_to(&probe, SocketAddr::new(t.ip(), port));
+                }
+            }
+            round += 1;
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break Err(anyhow!("no answer through the networks' firewalls"));
@@ -244,6 +257,25 @@ impl Hub {
             .map(|p| p.keys.clone())
             .unwrap_or_else(|| Keys::from_token(token))
     }
+}
+
+/// Ports probed besides the advertised one, per 250 ms round.
+const SPRAY_PER_ROUND: usize = 48;
+/// How far from the advertised port to look.
+const SPRAY_RANGE: i32 = 1024;
+
+/// Round `round`'s batch of ports near `base`: +1, -1, +2, -2, … out to
+/// `SPRAY_RANGE`, then from the start again.
+fn spray_ports(base: u16, round: usize) -> Vec<u16> {
+    let total = (SPRAY_RANGE * 2) as usize;
+    (0..SPRAY_PER_ROUND)
+        .map(|i| (round * SPRAY_PER_ROUND + i) % total)
+        .filter_map(|n| {
+            let k = (n / 2) as i32 + 1;
+            let off = if n % 2 == 0 { k } else { -k };
+            u16::try_from(base as i32 + off).ok().filter(|p| *p >= 1024)
+        })
+        .collect()
 }
 
 fn probe_packet(tag: [u8; 8], conn: u32, role: Role, kind: Kind) -> Packet {
@@ -333,6 +365,9 @@ fn on_packet(shared: &Shared, tag: [u8; 8], b: &[u8], from: SocketAddr) {
         Kind::Probe | Kind::ProbeAck => {
             if !probe_ok(&p, shared.role.other()) {
                 return;
+            }
+            if !t.conns.contains_key(&id) && !t.punches.contains_key(&id) {
+                log::info!("tunnel {}: {:?} from {from}", p.conn, p.kind);
             }
             if p.kind == Kind::Probe {
                 let ack = probe_packet(tag, p.conn, shared.role, Kind::ProbeAck).encode(&key);
@@ -465,6 +500,17 @@ mod tests {
         for n in 0..b.len() {
             let _ = parse_stun(&b[..n]);
         }
+    }
+
+    #[test]
+    fn spray_covers_the_range_around_the_port() {
+        let mut all = std::collections::HashSet::new();
+        for r in 0..(2 * SPRAY_RANGE as usize / SPRAY_PER_ROUND + 1) {
+            all.extend(spray_ports(40000, r));
+        }
+        assert!(all.contains(&40001) && all.contains(&38976) && all.contains(&41024));
+        assert!(!all.contains(&40000));
+        assert!(spray_ports(1030, 0).iter().all(|p| *p >= 1024));
     }
 
     #[test]

@@ -79,8 +79,22 @@ pub fn connect(rv: &Arc<Rendezvous>, access_token: &str, timeout: Duration) -> R
     if targets.is_empty() {
         return Err(anyhow!("the PC published no address"));
     }
+    log::info!("tunnel {conn}: this network is {endpoints:?}; the PC is at {targets:?}");
     let left = deadline.saturating_duration_since(Instant::now());
-    let peer = hub.punch(token, conn, &targets, left.max(Duration::from_secs(5)))?;
+    let peer = hub
+        .punch(token, conn, &targets, left.max(Duration::from_secs(5)))
+        .map_err(|e| {
+            anyhow!(
+                "{e} (this network {}, the PC {})",
+                endpoints
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                pc.endpoints.join(", ")
+            )
+        })?;
+    log::info!("tunnel {conn}: punched through to {peer}");
     let (c, incoming) = hub.open(token, conn, peer);
     Ok(Tunnel {
         hub,
