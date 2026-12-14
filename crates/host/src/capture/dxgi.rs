@@ -204,7 +204,7 @@ impl DesktopDuplication {
     /// fine: frames are scaled to the stream size, and the touch area follows
     /// `desktop_rect`.
     fn reopen(&mut self) -> Result<()> {
-        const MAX_LOST_STREAK: u32 = 30;
+        const MAX_LOST_STREAK: u32 = 12;
         let quick = self
             .last_lost
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -219,7 +219,7 @@ impl DesktopDuplication {
                 }
             );
         }
-        // Still lost after about half a minute: give up on this capture so
+        // Still lost after about eight seconds: give up on this capture so
         // the session ends and the tablet reconnects with a fresh one (it
         // does that by itself), instead of showing a frozen picture.
         if streak >= MAX_LOST_STREAK {

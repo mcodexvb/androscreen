@@ -165,6 +165,52 @@ fn through_tunnel(
     }
 }
 
+/// The stream's largest side: the user's limit, and half the screen while
+/// the network is slow.
+fn stream_max_size(source: (u32, u32), max_size: u32, half: bool) -> u32 {
+    if !half {
+        return max_size;
+    }
+    let half_side = source.0.max(source.1) / 2;
+    if max_size > 0 {
+        max_size.min(half_side)
+    } else {
+        half_side
+    }
+}
+
+/// When to switch to a half-size picture and back, with some patience so
+/// a short dip doesn't flip the size (each switch costs a keyframe).
+struct SizePolicy {
+    since: Option<Instant>,
+}
+
+impl SizePolicy {
+    /// Below this the full-size picture turns to mush and lags.
+    const LOW_KBPS: u32 = 1200;
+    /// Back to full size once the half-size stream has this much room.
+    const HIGH_KBPS: u32 = 3500;
+
+    fn update(&mut self, kbps: u32, half: bool, now: Instant) -> bool {
+        let (crossing, hold) = if half {
+            (kbps >= Self::HIGH_KBPS, Duration::from_secs(10))
+        } else {
+            (kbps <= Self::LOW_KBPS, Duration::from_secs(3))
+        };
+        if !crossing {
+            self.since = None;
+            return half;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) >= hold {
+            self.since = None;
+            !half
+        } else {
+            half
+        }
+    }
+}
+
 /// Takes a connection slot for `ip` if the limits allow it.
 fn admit(
     counts: &mut HashMap<IpAddr, usize>,
@@ -971,6 +1017,9 @@ fn stream_loop<W: Write>(
     let mut layout = encoder.layout();
     let mut full = true;
     let mut source_size = source.size();
+    let mut half_size = false;
+    let mut refit = false;
+    let mut size_policy = SizePolicy { since: None };
     let mut adapt = crate::adapt::Adapt::new(args.bitrate_kbps, args.fps);
     let mut interval = Duration::from_secs(1) / adapt.fps();
     let start = Instant::now();
@@ -1079,14 +1128,21 @@ fn stream_loop<W: Write>(
             Some(frame) => {
                 // The monitor changed resolution: re-fit the stream so the
                 // phone shows the new shape instead of stretching the old one.
-                if (frame.width, frame.height) != source_size {
+                if (frame.width, frame.height) != source_size || refit {
+                    refit = false;
                     source_size = (frame.width, frame.height);
-                    let (nw, nh) = fit_size(source_size, phone, args.max_size);
+                    let max = stream_max_size(source_size, args.max_size, half_size);
+                    let (nw, nh) = fit_size(source_size, phone, max);
                     if (nw, nh) != (w, h) {
                         log::info!(
-                            "screen is now {}x{}; streaming {nw}x{nh}",
+                            "screen is now {}x{}; streaming {nw}x{nh}{}",
                             source_size.0,
-                            source_size.1
+                            source_size.1,
+                            if half_size {
+                                " (half size for a slow network)"
+                            } else {
+                                ""
+                            }
                         );
                         *encoder =
                             H264Encoder::new(args.encoder, nw, nh, adapt.fps(), adapt.kbps())?;
@@ -1167,6 +1223,16 @@ fn stream_loop<W: Write>(
                 log::warn!("{e:#}");
             }
             interval = Duration::from_secs(1) / fps;
+        }
+        // On a slow network a full-size picture can't get small enough per
+        // frame (the encoder overshoots and delay builds up): send half
+        // size, which the tablet scales up, until the network recovers.
+        let want = size_policy.update(adapt.kbps(), half_size, Instant::now());
+        if want != half_size {
+            half_size = want;
+            refit = true;
+            // Make the next frame come even on a still screen.
+            last_sent = Instant::now() - IDLE_REFRESH;
         }
 
         // Text copied on the PC goes to the phone.
@@ -1316,6 +1382,27 @@ mod tests {
         let answer = phone.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
         (r, answer)
+    }
+
+    #[test]
+    fn slow_networks_get_a_half_size_picture() {
+        let t0 = Instant::now();
+        let mut p = SizePolicy { since: None };
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // A short dip doesn't switch.
+        assert!(!p.update(500, false, at(0)));
+        assert!(!p.update(4000, false, at(1)));
+        assert!(!p.update(500, false, at(2)));
+        assert!(!p.update(500, false, at(4)));
+        assert!(p.update(500, false, at(5)), "slow for 3 s: half size");
+        // Back up only after 10 s with room to spare.
+        assert!(p.update(4000, true, at(6)));
+        assert!(p.update(2000, true, at(10)));
+        assert!(p.update(4000, true, at(11)));
+        assert!(!p.update(4000, true, at(21)));
+        assert_eq!(stream_max_size((2000, 1200), 0, true), 1000);
+        assert_eq!(stream_max_size((2000, 1200), 800, true), 800);
+        assert_eq!(stream_max_size((2000, 1200), 0, false), 0);
     }
 
     #[test]
