@@ -30,6 +30,8 @@ pub mod client;
 #[cfg(windows)]
 pub mod helper;
 #[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
 pub mod service;
 
 pub const SERVICE_NAME: &str = "AndroScreenUnlock";

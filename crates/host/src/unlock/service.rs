@@ -19,11 +19,12 @@ use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, GetNamedPipeClientSessionId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, CreatePipe, GetNamedPipeClientSessionId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -117,6 +118,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     *STATUS.lock().unwrap() = Some(h.0 as isize);
     set_state(SERVICE_RUNNING);
+    log::info!("unlock service {} started", env!("CARGO_PKG_VERSION"));
     if let Err(e) = serve() {
         log::error!("unlock service: {e:#}");
     }
@@ -137,7 +139,8 @@ fn serve() -> Result<()> {
             lpSecurityDescriptor: sd.0,
             bInheritHandle: false.into(),
         };
-        let mut mode: FILE_FLAGS_AND_ATTRIBUTES = PIPE_ACCESS_DUPLEX;
+        // Overlapped: pictures go out while input comes in (see pipe.rs).
+        let mut mode: FILE_FLAGS_AND_ATTRIBUTES = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first {
             // Fails if someone else created the pipe first (squatting).
             mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -166,30 +169,19 @@ fn serve() -> Result<()> {
             continue;
         }
         first = false;
-        if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) } {
-            // ERROR_PIPE_CONNECTED: the client came before we waited.
-            if e.code() != windows::Win32::Foundation::ERROR_PIPE_CONNECTED.to_hresult() {
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
-                continue;
-            }
+        let pipe = unsafe { super::pipe::Duplex::from_raw(pipe) };
+        if pipe.connect().is_err() {
+            continue;
         }
         if STOP.load(Ordering::SeqCst) {
-            unsafe {
-                let _ = CloseHandle(pipe);
-            }
             break;
         }
-        let raw = pipe.0 as isize;
         std::thread::spawn(move || {
-            let pipe = HANDLE(raw as _);
             let mut session = 0u32;
-            let session = unsafe { GetNamedPipeClientSessionId(pipe, &mut session) }
+            let session = unsafe { GetNamedPipeClientSessionId(pipe.handle(), &mut session) }
                 .ok()
                 .map(|()| session);
-            let file = unsafe { File::from_raw_handle(raw as _) };
-            if let Err(e) = client_session(file, session) {
+            if let Err(e) = client_session(pipe, session) {
                 log::info!("unlock refused: {e:#}");
             }
         });
@@ -214,11 +206,11 @@ fn security_descriptor(sddl: &str) -> Result<PSECURITY_DESCRIPTOR> {
     Ok(sd)
 }
 
-fn end(pipe: &mut File, why: &str) {
+fn end(pipe: &mut super::pipe::Duplex, why: &str) {
     let _ = write_frame(pipe, END, why.as_bytes());
 }
 
-fn client_session(mut pipe: File, session: Option<u32>) -> Result<()> {
+fn client_session(mut pipe: super::pipe::Duplex, session: Option<u32>) -> Result<()> {
     let console = unsafe { WTSGetActiveConsoleSessionId() };
     if session != Some(console) {
         end(
@@ -320,7 +312,7 @@ impl Drop for Child {
     }
 }
 
-fn run_helper(mut pipe: File, session: u32, hello: &Hello) -> Result<()> {
+fn run_helper(mut pipe: super::pipe::Duplex, session: u32, hello: &Hello) -> Result<()> {
     let exe = std::env::current_exe()?;
     // Pipes to the helper's stdin/stdout; only the child's ends inherit.
     let inherit = SECURITY_ATTRIBUTES {
@@ -407,7 +399,7 @@ fn run_helper(mut pipe: File, session: u32, hello: &Hello) -> Result<()> {
     let mut from_helper = unsafe { File::from_raw_handle(out_r.0 as _) };
 
     // Helper -> app: only pictures go out.
-    let mut to_app = pipe.try_clone()?;
+    let mut to_app = pipe.clone();
     let pictures = std::thread::spawn(move || {
         while let Ok(Some((kind, payload))) = read_frame(&mut from_helper) {
             if !matches!(kind, CONFIG | VIDEO) {

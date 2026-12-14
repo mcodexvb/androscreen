@@ -95,7 +95,7 @@ fn open_screen(display: usize, device: Option<&str>) -> Result<Box<dyn FrameSour
         // Connected while the PC is locked: nothing can be captured until
         // the unlock, so wait for it (and offer unlocking from the tablet)
         // instead of failing the connection.
-        Err(e) if dxgi::pc_locked() => {
+        Err(e) if dxgi::pc_locked() || dxgi::refused_by_secure_desktop(&e) => {
             log::info!("the PC is locked; the picture starts after the unlock ({e:#})");
             Ok(Box::new(WhenUnlocked {
                 target,

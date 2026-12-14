@@ -1,10 +1,10 @@
 //! The app's side of an unlock session: talks to the unlock service over
 //! its pipe and turns what it hears into [`Event`]s for the stream loop.
 
+use super::pipe::Duplex;
 use super::*;
 use anyhow::{bail, Context, Result};
-use std::fs::File;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::IntoRawHandle;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Pipes::GetNamedPipeServerSessionId;
@@ -16,7 +16,7 @@ pub fn available() -> bool {
 
 /// Sends tablet input to the lock screen; cheap to clone.
 #[derive(Clone)]
-pub struct Input(Arc<Mutex<File>>);
+pub struct Input(Arc<Mutex<Duplex>>);
 
 impl Input {
     /// `kind` and `payload` of one protocol message.
@@ -33,7 +33,7 @@ impl Input {
 }
 
 pub struct Session {
-    pipe: Arc<Mutex<File>>,
+    pipe: Arc<Mutex<Duplex>>,
     /// Set when the app is done; the reader then hangs up at the next
     /// picture (one comes at least every second), which ends the helper.
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -52,19 +52,23 @@ impl Session {
         events: impl Fn(Event) -> bool + Send + 'static,
     ) -> Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
-        let pipe = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .access_mode(super::service::CLIENT_ACCESS)
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED.0)
             .open(PIPE_NAME)
             .context("the unlock service isn't running")?;
+        // Overlapped, so the proof and input can be written while the
+        // reader below waits for pictures.
+        let pipe = unsafe { Duplex::from_raw(HANDLE(file.into_raw_handle() as _)) };
         // Only a Windows service (session 0) may answer here; a program in
         // the user's own session could have created a pipe of that name.
         let mut session = u32::MAX;
-        unsafe { GetNamedPipeServerSessionId(HANDLE(pipe.as_raw_handle() as _), &mut session) }
+        unsafe { GetNamedPipeServerSessionId(pipe.handle(), &mut session) }
             .context("checking the unlock service")?;
         if session != 0 {
             bail!("the unlock pipe isn't served by a Windows service");
         }
-        let mut writer = pipe.try_clone()?;
+        let mut writer = pipe.clone();
         let hello = serde_json::to_vec(&Hello {
             width: tablet.0,
             height: tablet.1,

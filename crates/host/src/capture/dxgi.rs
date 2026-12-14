@@ -258,20 +258,32 @@ impl DesktopDuplication {
         // Locked (Win+L) or on another secure screen: a normal app can't
         // capture that. Keep the session and wait for the unlock instead of
         // giving up, so the picture comes back by itself.
-        if pc_locked() && !super::ON_SECURE_DESKTOP.load(std::sync::atomic::Ordering::Relaxed) {
-            if !self.locked {
-                log::info!("the PC is locked; waiting for it to be unlocked");
-                self.locked = true;
-            }
-            self.lost_streak = 0;
-            self.last_lost = None;
-            std::thread::sleep(Duration::from_millis(500));
+        let on_secure = super::ON_SECURE_DESKTOP.load(std::sync::atomic::Ordering::Relaxed);
+        if !on_secure && pc_locked() {
+            self.mark_locked("the PC is locked");
             return Ok(());
         }
         if self.locked {
-            log::info!("the PC is unlocked again");
-            self.locked = false;
+            // Windows says it's unlocked; the capture agrees only once the
+            // lock screen is really gone (on Windows 10 the input desktop
+            // and session state can say "unlocked" a little early).
             attach_input_desktop();
+            match Self::new(self.target.clone()) {
+                Ok(fresh) => {
+                    log::info!("the PC is unlocked again");
+                    self.locked = false;
+                    self.adopt(fresh, 0);
+                    return Ok(());
+                }
+                Err(e) if !on_secure && refused_by_secure_desktop(&e) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::info!("the PC is unlocked again ({e:#})");
+                    self.locked = false;
+                }
+            }
         }
         let quick = self
             .last_lost
@@ -310,22 +322,13 @@ impl DesktopDuplication {
         for _ in 0..40 {
             match Self::new(self.target.clone()) {
                 Ok(fresh) => {
-                    if (fresh.width, fresh.height) != (self.width, self.height) {
-                        log::info!(
-                            "monitor is now {}x{} (was {}x{}); scaling it to the stream size. \
-                             Reconnect the phone for a pixel-exact picture",
-                            fresh.width,
-                            fresh.height,
-                            self.width,
-                            self.height
-                        );
-                    }
-                    let (shape, at) = (self.pointer_shape.take(), self.pointer_at);
-                    *self = fresh;
-                    self.pointer_shape = shape;
-                    self.pointer_at = at;
-                    self.lost_streak = streak;
-                    self.last_lost = Some(std::time::Instant::now());
+                    self.adopt(fresh, streak);
+                    return Ok(());
+                }
+                // Access denied: the lock screen (or UAC) has the screen;
+                // wait for it like for a lock instead of giving up.
+                Err(e) if !on_secure && refused_by_secure_desktop(&e) => {
+                    self.mark_locked("the screen is on the lock screen or a secure prompt");
                     return Ok(());
                 }
                 Err(e) => {
@@ -337,6 +340,37 @@ impl DesktopDuplication {
         Err(last_err.unwrap())
             .context(super::CaptureLost)
             .context("the monitor did not come back after a display change")
+    }
+
+    /// Waits a moment while the PC is locked; logs the change once.
+    fn mark_locked(&mut self, why: &str) {
+        if !self.locked {
+            log::info!("{why}; waiting for it to be unlocked");
+            self.locked = true;
+        }
+        self.lost_streak = 0;
+        self.last_lost = None;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    /// Switches to a freshly opened capture of the same output.
+    fn adopt(&mut self, fresh: Self, streak: u32) {
+        if (fresh.width, fresh.height) != (self.width, self.height) {
+            log::info!(
+                "monitor is now {}x{} (was {}x{}); scaling it to the stream size. \
+                 Reconnect the phone for a pixel-exact picture",
+                fresh.width,
+                fresh.height,
+                self.width,
+                self.height
+            );
+        }
+        let (shape, at) = (self.pointer_shape.take(), self.pointer_at);
+        *self = fresh;
+        self.pointer_shape = shape;
+        self.pointer_at = at;
+        self.lost_streak = streak;
+        self.last_lost = Some(std::time::Instant::now());
     }
 
     /// The rectangles that changed in the frame just acquired: where areas
@@ -814,6 +848,15 @@ impl FrameSource for DesktopDuplication {
 
 /// Whether the desktop that gets input is the lock screen (or UAC's secure
 /// desktop): a normal process can't open it, or it isn't called "Default".
+/// Whether Desktop Duplication was refused with "access denied", which is
+/// what it says while the lock screen or a UAC prompt has the screen.
+pub fn refused_by_secure_desktop(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<windows::core::Error>()
+            .is_some_and(|w| w.code() == windows::Win32::Foundation::E_ACCESSDENIED)
+    })
+}
+
 /// Whether this PC's session is locked (Win+L) or on another secure
 /// desktop. Windows' own session state is the reliable part: on Windows 10
 /// the input desktop can look like the normal one again a moment after
