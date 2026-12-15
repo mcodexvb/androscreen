@@ -386,6 +386,65 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The tablet sends a big burst (camera video) while the PC reads in
+    /// small pieces: the PC must not take more TLS records than it has
+    /// read out ("received plaintext buffer full" ended sessions).
+    #[test]
+    fn tls_reader_survives_a_burst() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("androscreen-burst-{}", std::process::id()));
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let config = crate::tls::server_config(&identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        const TOTAL: usize = 2 << 20;
+        let pc = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let guard = crate::tls::Guard::new(&sock, stop, Some(Duration::from_secs(10))).unwrap();
+            let (conn, sock) = crate::tls::accept(config, sock, &guard).unwrap();
+            let (mut reader, _writer) = crate::tls::split(conn, sock, guard).unwrap();
+            // Let the burst pile up in the socket first.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut got = 0usize;
+            let mut sum = 0u64;
+            let mut buf = [0u8; 100];
+            while got < TOTAL {
+                let n = reader.read(&mut buf).unwrap();
+                assert!(n > 0, "ended early at {got}");
+                sum += buf[..n].iter().map(|&b| b as u64).sum::<u64>();
+                got += n;
+            }
+            sum
+        });
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+            .with_no_client_auth();
+        let sock = TcpStream::connect(addr).unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(config), "androscreen".try_into().unwrap())
+                .unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        let data: Vec<u8> = (0..TOTAL).map(|i| (i * 7 % 251) as u8).collect();
+        let want: u64 = data.iter().map(|&b| b as u64).sum();
+        // Big records (keyframes) followed by small ones, like camera video.
+        let mut at = 0;
+        let mut i = 0;
+        while at < TOTAL {
+            let n = if i % 6 == 0 { 16 * 1024 } else { 700 }.min(TOTAL - at);
+            tls.write_all(&data[at..at + n]).unwrap();
+            at += n;
+            i += 1;
+        }
+        tls.flush().unwrap();
+        assert_eq!(pc.join().unwrap(), want);
+    }
+
     /// Accepts any certificate: the test only checks that the host answers.
     #[derive(Debug)]
     struct AnyCert(Arc<rustls::crypto::CryptoProvider>);

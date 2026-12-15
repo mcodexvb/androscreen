@@ -264,6 +264,14 @@ class MainActivity : Activity(), Session.Ui {
         surfaceView = SurfaceView(this).apply { visibility = View.GONE }
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                // The PC sends about 30 frames a second. Saying so keeps phones
+                // with variable refresh (90/120 Hz) from switching the panel's
+                // rate back and forth, which can show as flicker.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        holder.surface.setFrameRate(30f, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                    } catch (ignored: Exception) {}
+                }
                 Session.client?.decoder?.attach(holder.surface)
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {

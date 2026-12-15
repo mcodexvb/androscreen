@@ -136,6 +136,9 @@ pub struct TlsReader {
     conn: Arc<Mutex<ServerConnection>>,
     sock: TcpStream,
     guard: Guard,
+    /// Bytes from the socket that rustls hasn't taken yet.
+    pending: Vec<u8>,
+    taken: usize,
 }
 
 pub struct TlsWriter {
@@ -154,6 +157,8 @@ pub fn split(
             conn: conn.clone(),
             sock: sock.try_clone()?,
             guard,
+            pending: Vec::new(),
+            taken: 0,
         },
         TlsWriter { conn, sock },
     ))
@@ -168,30 +173,47 @@ fn flush_tls(conn: &mut ServerConnection, mut sock: &TcpStream) -> io::Result<()
 
 impl Read for TlsReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut raw = [0u8; 16 * 1024];
         loop {
-            {
-                let mut conn = self.conn.lock().unwrap();
-                match conn.reader().read(buf) {
-                    Ok(n) => return Ok(n),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            // Block on the socket without holding the lock.
-            let n = self.guard.read(&self.sock, &mut raw)?;
             let mut conn = self.conn.lock().unwrap();
+            // Hand out what's already decrypted first: rustls holds only
+            // so much plaintext, and refuses more records ("received
+            // plaintext buffer full") until it has been read. Feeding it a
+            // whole socket read at once broke big bursts from the tablet
+            // (camera video) and ended the session.
+            match conn.reader().read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            if self.taken < self.pending.len() {
+                let mut rest = &self.pending[self.taken..];
+                let before = rest.len();
+                conn.read_tls(&mut rest)?;
+                if rest.len() == before {
+                    return Err(io::Error::other("TLS: the connection took no more data"));
+                }
+                self.taken += before - rest.len();
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                flush_tls(&mut conn, &self.sock)?;
+                continue;
+            }
+            drop(conn);
+            // Block on the socket without holding the lock.
+            self.pending.resize(16 * 1024, 0);
+            self.taken = 0;
+            let n = match self.guard.read(&self.sock, &mut self.pending) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.pending.clear();
+                    return Err(e);
+                }
+            };
+            self.pending.truncate(n);
             if n == 0 {
                 // Peer closed without close_notify: report end of stream.
                 return Ok(0);
             }
-            let mut rest = &raw[..n];
-            while !rest.is_empty() {
-                conn.read_tls(&mut rest)?;
-                conn.process_new_packets()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            }
-            flush_tls(&mut conn, &self.sock)?;
         }
     }
 }
