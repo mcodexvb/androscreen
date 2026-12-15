@@ -90,10 +90,18 @@ impl Drop for Shared {
 }
 
 /// Fills `out` with the latest tablet picture, or the placeholder.
+///
+/// `out` must be the same buffer on every call: when the writer is busy, or a
+/// picture is late, the previous picture is shown again instead of flashing
+/// the placeholder.
 #[derive(Default)]
 pub(crate) struct Frames {
     shared: Option<Shared>,
     last_try: Option<Instant>,
+    /// `out` holds a good picture from an earlier call.
+    have: bool,
+    /// A stored copy of the last good picture, for a read that tore `out`.
+    last: Vec<u8>,
 }
 
 impl Frames {
@@ -102,12 +110,21 @@ impl Frames {
             self.last_try = Some(Instant::now());
             self.shared = Shared::open();
         }
-        let ok = match &self.shared {
+        let got = match &self.shared {
             Some(s) => unsafe { camshare::read(s.view.Value as *const u8, out) },
-            None => false,
+            None => camshare::Got::Nothing,
         };
-        if !ok {
-            camshare::placeholder(out);
+        match got {
+            camshare::Got::Picture => {
+                self.have = true;
+                self.last.clear();
+                self.last.extend_from_slice(out);
+            }
+            camshare::Got::Busy if self.have => out.copy_from_slice(&self.last),
+            _ => {
+                self.have = false;
+                camshare::placeholder(out);
+            }
         }
     }
 }
@@ -159,10 +176,7 @@ impl Stream {
             inner: Mutex::new(StreamState {
                 state: MF_STREAM_STATE_STOPPED,
                 source: Some(source),
-                frames: Frames {
-                    shared: None,
-                    last_try: None,
-                },
+                frames: Frames::default(),
                 buf: vec![0; camshare::FRAME_SIZE],
                 started: None,
             }),

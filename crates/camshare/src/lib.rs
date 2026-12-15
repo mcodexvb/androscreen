@@ -104,34 +104,51 @@ impl Writer {
     }
 }
 
-/// Copies the latest picture into `out` ([`FRAME_SIZE`] bytes). Returns false
-/// if there is no fresh picture.
+/// What [`read`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Got {
+    /// `out` now holds the latest picture.
+    Picture,
+    /// The writer was busy with the next picture; `out` may be half
+    /// overwritten, so the caller should show its previous picture.
+    Busy,
+    /// There is no fresh picture (the camera is off or stalled).
+    Nothing,
+}
+
+/// Copies the latest picture into `out` ([`FRAME_SIZE`] bytes).
 ///
 /// # Safety
 /// `base` must point to a mapped region of at least [`TOTAL_SIZE`] bytes.
-pub unsafe fn read(base: *const u8, out: &mut [u8]) -> bool {
+pub unsafe fn read(base: *const u8, out: &mut [u8]) -> Got {
     let h = &*(base as *const Header);
     if h.magic != MAGIC || h.version != VERSION || h.width != WIDTH || h.height != HEIGHT {
-        return false;
+        return Got::Nothing;
     }
-    for _ in 0..4 {
+    // A picture takes well under a millisecond to write, so wait a little
+    // for the writer instead of giving up at once.
+    for attempt in 0..20 {
         let s1 = h.seq.load(Ordering::Acquire);
         if s1 & 1 == 1 {
-            std::thread::yield_now();
+            if attempt < 10 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             continue;
         }
         let written = h.written_ms.load(Ordering::Acquire);
         if written == 0 || now_ms().saturating_sub(written) > STALE_MS {
-            return false;
+            return Got::Nothing;
         }
         let n = out.len().min(FRAME_SIZE);
         std::ptr::copy_nonoverlapping(base.add(HEADER_SIZE), out.as_mut_ptr(), n);
         std::sync::atomic::fence(Ordering::Acquire);
         if h.seq.load(Ordering::Acquire) == s1 {
-            return true;
+            return Got::Picture;
         }
     }
-    false
+    Got::Busy
 }
 
 /// A neutral dark picture for when the tablet's camera is off.
@@ -151,12 +168,26 @@ mod tests {
         let base = mem.as_mut_ptr() as *mut u8;
         let mut w = unsafe { Writer::new(base) };
         let mut out = vec![0u8; FRAME_SIZE];
-        assert!(!unsafe { read(base, &mut out) });
+        assert_eq!(unsafe { read(base, &mut out) }, Got::Nothing);
         let frame = vec![77u8; FRAME_SIZE];
         w.write(&frame);
-        assert!(unsafe { read(base, &mut out) });
+        assert_eq!(unsafe { read(base, &mut out) }, Got::Picture);
         assert_eq!(out, frame);
         w.clear();
-        assert!(!unsafe { read(base, &mut out) });
+        assert_eq!(unsafe { read(base, &mut out) }, Got::Nothing);
+    }
+
+    #[test]
+    fn a_busy_writer_is_not_reported_as_no_picture() {
+        let mut mem = vec![0u64; TOTAL_SIZE / 8 + 1];
+        let base = mem.as_mut_ptr() as *mut u8;
+        let mut w = unsafe { Writer::new(base) };
+        w.write(&vec![1u8; FRAME_SIZE]);
+        // The writer is half way through the next picture.
+        let h = w.header();
+        h.seq
+            .store(h.seq.load(Ordering::Relaxed) | 1, Ordering::Release);
+        let mut out = vec![0u8; FRAME_SIZE];
+        assert_eq!(unsafe { read(base, &mut out) }, Got::Busy);
     }
 }
