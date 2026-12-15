@@ -253,6 +253,19 @@ on the tablet and turned back on when it stops or the tablet disconnects. (A
 few audio drivers also silence the recording when muted; then turn Sound only
 here off.)
 
+### Zoom (trackpad mode)
+
+Pinch on the tablet to zoom into the PC's picture (up to 4×) and move the
+fingers while pinching to pan. A two-finger slide without pinching still
+scrolls. Quick menu > Input > **Reset zoom** goes back to the whole screen.
+
+### Drivers
+
+Two features need free drivers that AndroScreen can't include: **Second
+screen** needs the Virtual Display Driver, and the tablet as a **microphone**
+needs VB-CABLE. The PC app checks for them and, when one is missing, shows a
+button to install it (winget) or open its official download page.
+
 ### Media keys and volume buttons
 
 Quick menu > **Media** has the PC's volume (down, mute, up) and its player

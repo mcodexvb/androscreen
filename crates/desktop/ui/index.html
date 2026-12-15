@@ -71,6 +71,12 @@
             <span><strong>Mirror</strong><small>The same picture as one of your monitors.</small></span></label>
         </div>
         <div class="hint hidden" id="extend-note">Second screen needs Windows and the free Virtual Display Driver.</div>
+        <div class="notice hidden" id="vdd-missing">
+          <span>Second screen needs the free <b>Virtual Display Driver</b>, which isn't installed on this PC. Download and install it, then connect the tablet again. Mirror works without it.</span>
+          <button class="primary" id="vdd-install">Install it</button>
+          <button data-download="display">Download page</button>
+          <span class="hint" id="vdd-result"></span>
+        </div>
       </div>
     </section>
 
@@ -125,6 +131,8 @@
         <p class="hint">Turn them on from the tablet's menu (Share &gt; Camera to PC, Mic to PC). Apps on this PC then see <b>AndroScreen Camera</b>, and <b>CABLE Output</b> as a microphone.</p>
         <div class="inline"><button id="camera-setup">Set up camera</button> <button id="camera-remove" class="hidden">Remove camera</button> <span class="hint" id="camera-result"></span></div>
         <p class="hint">The camera needs a one-time setup with an admin prompt. The microphone needs the free <b>VB-CABLE</b> driver from vb-audio.com.</p>
+        <div class="inline hidden" id="cable-missing"><span class="hint">VB-CABLE isn't installed, so the tablet's microphone can't reach apps yet.</span> <button data-download="cable">Download VB-CABLE</button></div>
+        <p class="hint hidden" id="cable-ok">VB-CABLE is installed.</p>
       </div>
       <div class="card">
         <h3>Unlock from the tablet</h3>

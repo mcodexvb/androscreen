@@ -92,6 +92,89 @@ struct Snapshot {
     camera_ready: bool,
     /// The "unlock from the tablet" service is installed and running.
     unlock_ready: bool,
+    /// Which of the free drivers some features need are installed.
+    drivers: androscreen_host::drivers::Drivers,
+}
+
+/// Checks the drivers at most every ten seconds (listing audio devices
+/// takes a moment), so one installed meanwhile shows up by itself.
+fn drivers() -> androscreen_host::drivers::Drivers {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, androscreen_host::drivers::Drivers)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    match *cache {
+        Some((at, d)) if at.elapsed() < Duration::from_secs(10) => d,
+        _ => {
+            let d = androscreen_host::drivers::check();
+            *cache = Some((Instant::now(), d));
+            d
+        }
+    }
+}
+
+/// Installs the Virtual Display Driver with winget, in a console window the
+/// person can watch (winget and Windows ask there for their OK). Without
+/// winget, opens the download page instead.
+#[tauri::command]
+fn install_display_driver() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let winget = std::process::Command::new("winget")
+            .arg("--version")
+            .creation_flags_no_window()
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !winget {
+            open_download("display".into())?;
+            return Ok("winget isn't available, so the download page opened instead.".into());
+        }
+        std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "start",
+                "Install Virtual Display Driver",
+                "cmd.exe",
+                "/k",
+                androscreen_host::drivers::DISPLAY_DRIVER_WINGET,
+            ])
+            .spawn()
+            .map_err(|e| format!("could not start winget: {e}"))?;
+        Ok("Follow the window that opened. When it's done, connect the tablet again.".into())
+    }
+    #[cfg(not(windows))]
+    Err("The Virtual Display Driver is for Windows.".into())
+}
+
+#[cfg(windows)]
+trait NoWindow {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl NoWindow for std::process::Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000)
+    }
+}
+
+/// Opens a driver's official download page in the browser. Only the
+/// known pages: the window can't make this open any other address.
+#[tauri::command]
+fn open_download(driver: String) -> Result<(), String> {
+    let url = androscreen_host::drivers::download_page(&driver).ok_or("unknown driver")?;
+    #[cfg(windows)]
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("could not open the browser: {e}"))?;
+    #[cfg(not(windows))]
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| format!("could not open the browser: {e}"))?;
+    Ok(())
 }
 
 fn changed(app: &AppHandle) {
@@ -326,6 +409,7 @@ async fn get_state(app: AppHandle, state: State<'_, App>) -> Result<Snapshot, St
         qr_svg,
         camera_ready: camera::is_set_up(),
         unlock_ready: unlock::is_set_up(),
+        drivers: drivers(),
     })
 }
 
@@ -935,6 +1019,8 @@ fn main() {
             remove_camera,
             setup_unlock,
             remove_unlock,
+            open_download,
+            install_display_driver,
             pick_and_send_files
         ])
         .setup(move |app| {

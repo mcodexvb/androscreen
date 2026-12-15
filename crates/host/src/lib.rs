@@ -8,6 +8,7 @@ pub mod approve;
 mod capture;
 mod convert;
 mod discovery;
+pub mod drivers;
 pub mod encoder;
 mod extend;
 #[cfg(windows)]

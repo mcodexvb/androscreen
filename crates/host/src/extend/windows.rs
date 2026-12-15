@@ -521,6 +521,12 @@ fn pick_mode(modes: &[(u32, u32, u32)], width: u32, height: u32) -> Option<(u32,
         .copied()
 }
 
+/// Whether the Virtual Display Driver is installed: its settings file is
+/// there (the installer puts it there) or Windows lists its display.
+pub fn driver_installed() -> bool {
+    settings_path().exists() || list_adapters().iter().any(is_vdd_adapter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify, is_vdd_adapter, pick_mode, Adapter, Vdd};

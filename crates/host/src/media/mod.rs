@@ -19,6 +19,12 @@ use androscreen_protocol::{CaptureState, VideoPacket};
 #[cfg(windows)]
 mod windows;
 
+/// Whether the VB-CABLE driver (for the tablet's microphone) is installed.
+#[cfg(windows)]
+pub fn cable_installed() -> bool {
+    windows::find_cable().is_some()
+}
+
 pub const OUT_W: usize = camshare::WIDTH as usize;
 pub const OUT_H: usize = camshare::HEIGHT as usize;
 /// Largest camera picture accepted from the tablet, either side.

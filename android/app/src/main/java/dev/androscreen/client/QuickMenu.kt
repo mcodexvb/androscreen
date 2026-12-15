@@ -11,8 +11,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
 
@@ -49,16 +51,33 @@ class QuickMenu(
         elevation = 8 * dp
     }
 
+    // The panel: one row of tabs (one per section), and the chosen
+    // section's buttons below, scrolling when they don't fit. Kept to the
+    // screen in both directions, so it works on small phones too.
     private val panel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply {
-            setColor(Color.argb(240, 17, 24, 39))
-            cornerRadius = 16 * dp
+            setColor(Color.argb(242, 17, 24, 39))
+            cornerRadius = 18 * dp
+            setStroke(px(1f), Color.argb(60, 255, 255, 255))
         }
-        setPadding(px(12f), px(10f), px(12f), px(12f))
+        setPadding(px(10f), px(10f), px(10f), px(10f))
         visibility = View.GONE
         elevation = 8 * dp
+        // Taps inside the panel don't fall through to the PC picture.
+        isClickable = true
     }
+    private val tabs = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+    private val tabScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(tabs)
+    }
+    private val grid = GridLayout(context)
+    private val body = ScrollView(context).apply {
+        isVerticalScrollBarEnabled = false
+        addView(grid)
+    }
+    private var current = prefs.getString("menu_tab", null)
 
     private var sections: List<Section> = emptyList()
     var isOpen = false
@@ -72,6 +91,10 @@ class QuickMenu(
         }
 
     init {
+        panel.addView(tabScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        panel.addView(body, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(8f) })
         val size = px(BUBBLE_DP)
         root.addView(bubble, FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START))
         root.addView(panel, FrameLayout.LayoutParams(
@@ -108,36 +131,70 @@ class QuickMenu(
         if (isOpen) build()
     }
 
+    /** How many buttons fit in a row: 3 on a phone, up to 4 on a tablet. */
+    private fun columns(): Int {
+        val avail = (root.width - px(40f)).coerceAtLeast(px(200f))
+        return (avail / px(BUTTON_DP + 6f)).coerceIn(2, 4)
+    }
+
     private fun build() {
-        panel.removeAllViews()
+        if (sections.isEmpty()) return
+        val shown = sections.firstOrNull { it.title == current } ?: sections.first()
+        current = shown.title
+        tabs.removeAllViews()
         for (section in sections) {
-            panel.addView(TextView(ctx).apply {
+            val selected = section === shown
+            tabs.addView(TextView(ctx).apply {
                 text = section.title
-                textSize = 12f
-                setTextColor(Color.rgb(156, 163, 175))
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(px(2f), px(6f), 0, px(4f))
+                textSize = 13f
+                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (selected) Color.WHITE else Color.rgb(156, 163, 175))
+                setPadding(px(12f), px(7f), px(12f), px(7f))
+                background = GradientDrawable().apply {
+                    cornerRadius = 16 * dp
+                    setColor(if (selected) Color.rgb(37, 99, 235) else Color.TRANSPARENT)
+                }
+                setOnClickListener {
+                    current = section.title
+                    prefs.edit().putString("menu_tab", section.title).apply()
+                    build()
+                    root.post { placePanel() }
+                }
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = px(4f) })
+        }
+        grid.removeAllViews()
+        grid.columnCount = columns()
+        for (item in shown.items) {
+            val on = item.active()
+            grid.addView(TextView(ctx).apply {
+                text = item.label
+                textSize = 13f
+                gravity = Gravity.CENTER
+                maxLines = 2
+                setTextColor(Color.WHITE)
+                setPadding(px(4f), 0, px(4f), 0)
+                background = GradientDrawable().apply {
+                    setColor(if (on) Color.rgb(37, 99, 235) else Color.rgb(45, 55, 72))
+                    cornerRadius = 12 * dp
+                }
+                setOnClickListener { item.onClick(); refresh() }
+            }, GridLayout.LayoutParams().apply {
+                width = px(BUTTON_DP)
+                height = px(46f)
+                setMargins(px(3f), px(3f), px(3f), px(3f))
             })
-            val grid = GridLayout(ctx).apply { columnCount = COLUMNS }
-            for (item in section.items) {
-                val on = item.active()
-                grid.addView(TextView(ctx).apply {
-                    text = item.label
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    background = GradientDrawable().apply {
-                        setColor(if (on) Color.rgb(37, 99, 235) else Color.rgb(55, 65, 81))
-                        cornerRadius = 10 * dp
-                    }
-                    setOnClickListener { item.onClick(); refresh() }
-                }, GridLayout.LayoutParams().apply {
-                    width = px(104f)
-                    height = px(44f)
-                    setMargins(px(3f), px(3f), px(3f), px(3f))
-                })
-            }
-            panel.addView(grid)
+        }
+        // Never taller or wider than the screen (small phones, landscape).
+        val maxW = (root.width - px(16f)).coerceAtLeast(px(160f))
+        val maxH = (root.height - px(16f)).coerceAtLeast(px(120f))
+        tabScroll.layoutParams = (tabScroll.layoutParams as LinearLayout.LayoutParams).apply {
+            width = minOf(maxW - px(20f), grid.columnCount * px(BUTTON_DP + 6f))
+        }
+        val rows = (shown.items.size + grid.columnCount - 1) / grid.columnCount
+        val wanted = rows * px(52f)
+        body.layoutParams = (body.layoutParams as LinearLayout.LayoutParams).apply {
+            height = minOf(wanted, (maxH - px(70f)).coerceAtLeast(px(52f)))
         }
     }
 
@@ -150,15 +207,23 @@ class QuickMenu(
         if (isOpen) placePanel()
     }
 
-    /** Opens the panel beside the bubble, kept on screen. */
+    /** Opens the panel beside the bubble, or centred when there's no room beside it; always on screen. */
     private fun placePanel() {
         val size = px(BUBBLE_DP)
+        val gap = px(8f).toFloat()
         val pw = panel.width.takeIf { it > 0 } ?: px(360f)
         val ph = panel.height.takeIf { it > 0 } ?: px(300f)
         val onLeft = bubble.x < root.width / 2f
-        panel.x = if (onLeft) bubble.x + size + px(8f) else bubble.x - pw - px(8f)
-        panel.y = (bubble.y + size / 2f - ph / 2f).coerceIn(px(8f).toFloat(), (root.height - ph - px(8f)).toFloat().coerceAtLeast(0f))
+        var x = if (onLeft) bubble.x + size + gap else bubble.x - pw - gap
+        val fits = x >= gap && x + pw <= root.width - gap
+        if (!fits) x = (root.width - pw) / 2f
+        panel.x = clamp(x, gap, root.width - pw - gap)
+        val y = if (fits) bubble.y + size / 2f - ph / 2f else bubble.y + size + gap
+        panel.y = clamp(if (!fits && y + ph > root.height - gap) bubble.y - ph - gap else y, gap, root.height - ph - gap)
     }
+
+    /** Like coerceIn, but never throws when the panel is bigger than the room. */
+    private fun clamp(v: Float, lo: Float, hi: Float): Float = if (hi < lo) lo else v.coerceIn(lo, hi)
 
     private inner class DragListener : View.OnTouchListener {
         private var downX = 0f
@@ -180,8 +245,8 @@ class QuickMenu(
                     val dy = e.rawY - downY
                     if (!dragging && abs(dx) + abs(dy) > px(8f)) dragging = true
                     if (dragging) {
-                        v.x = (startX + dx).coerceIn(0f, (root.width - v.width).toFloat())
-                        v.y = (startY + dy).coerceIn(0f, (root.height - v.height).toFloat())
+                        v.x = clamp(startX + dx, 0f, (root.width - v.width).toFloat())
+                        v.y = clamp(startY + dy, 0f, (root.height - v.height).toFloat())
                         if (isOpen) placePanel()
                     }
                 }
@@ -210,6 +275,6 @@ class QuickMenu(
     companion object {
         private const val BUBBLE_DP = 52f
         private const val IDLE_ALPHA = 0.55f
-        private const val COLUMNS = 3
+        private const val BUTTON_DP = 98f
     }
 }

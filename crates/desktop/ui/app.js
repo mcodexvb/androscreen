@@ -74,6 +74,11 @@ function render() {
   const extendRadio = document.querySelector("input[name=mode][value=extend]");
   extendRadio.disabled = !s.windows;
   $("extend-note").classList.toggle("hidden", s.windows);
+  // A driver a feature needs is missing: say so where it matters, with
+  // a button to its download page.
+  $("vdd-missing").classList.toggle("hidden", !s.windows || s.drivers.display || s.settings.mode !== "extend");
+  $("cable-missing").classList.toggle("hidden", !s.windows || s.drivers.cable);
+  $("cable-ok").classList.toggle("hidden", !s.windows || !s.drivers.cable);
   $("display-field").classList.toggle("hidden", s.settings.mode === "extend");
 
   const sel = $("display");
@@ -240,6 +245,16 @@ function wire() {
     catch (e) { text(out, String(e)); }
     await refresh();
   };
+  $("vdd-install").onclick = () => {
+    text($("vdd-result"), "Starting…");
+    invoke("install_display_driver").then((m) => text($("vdd-result"), m)).catch((e) => text($("vdd-result"), String(e)));
+  };
+  for (const b of document.querySelectorAll("[data-download]")) {
+    b.onclick = () => invoke("open_download", { driver: b.dataset.download }).catch((e) => {
+      $("error-banner").classList.remove("hidden");
+      text($("error-banner"), String(e));
+    });
+  }
   $("camera-setup").onclick = cameraAction("setup_camera", "Confirm the Windows prompt…");
   $("camera-remove").onclick = cameraAction("remove_camera", "Confirm the Windows prompt…");
   const unlockAction = (cmd) => async () => {

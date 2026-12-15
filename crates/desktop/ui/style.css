@@ -149,3 +149,7 @@ pre#log { margin: 0; font: 12px/1.55 "Cascadia Mono", Consolas, monospace; backg
   .qr-tile { align-self: center; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.notice { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding: 12px 14px;
+  border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.notice span { flex: 1 1 260px; }

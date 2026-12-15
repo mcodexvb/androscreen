@@ -15,7 +15,7 @@ pub mod settings;
 mod windows;
 
 #[cfg(windows)]
-pub use self::windows::{tidy, VirtualMonitor};
+pub use self::windows::{driver_installed, tidy, VirtualMonitor};
 
 /// Takes an unused virtual monitor off the desktop (the driver attaches one
 /// by itself when it starts). Nothing to do on other platforms.

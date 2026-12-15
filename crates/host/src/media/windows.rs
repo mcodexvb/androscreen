@@ -296,7 +296,7 @@ pub struct CableOutput {
     ring: Option<Arc<Mutex<Ring>>>,
 }
 
-fn find_cable() -> Option<cpal::Device> {
+pub(super) fn find_cable() -> Option<cpal::Device> {
     let host = cpal::default_host();
     host.output_devices().ok()?.find(|d| {
         d.description()

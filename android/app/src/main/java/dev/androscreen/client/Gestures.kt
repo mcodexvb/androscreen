@@ -15,6 +15,11 @@ interface MouseSink {
     fun combo(action: Int, mods: Int, key: Int) {}
     /** A gesture took effect (e.g. a drag started); a short vibration. */
     fun feedback() {}
+    /**
+     * Trackpad pinch: zoom the tablet's view of the PC by [factor] around
+     * ([focusX], [focusY]) and move it by ([dx], [dy]), in view pixels.
+     */
+    fun zoom(factor: Float, focusX: Float, focusY: Float, dx: Float, dy: Float) {}
 }
 
 /** Runs delayed work (long-press). Android: a Handler. Tests: a fake. */
@@ -37,6 +42,7 @@ interface Scheduler {
  *  - tap: left click
  *  - drag: press and hold still for a moment, then move; or tap, then touch and move
  *  - two fingers: scroll; two-finger tap: right click
+ *  - pinch: zoom the picture on the tablet (and move it while pinching)
  *
  * Both modes:
  *  - three fingers left/right: switch windows (Alt+Tab, live while sliding)
@@ -81,6 +87,11 @@ class Gestures(
     private var twoTravel = 0f
     private var lastCx = 0f
     private var lastCy = 0f
+    private var twoStartDist = 0f
+    private var lastDist = 0f
+    /** This two-finger gesture is a pinch (zoom), not a scroll. */
+    private var zooming = false
+    private var scrolling = false
     private var multiCount = 0
     private var multiStartX = 0f
     private var multiStartY = 0f
@@ -298,6 +309,17 @@ class Gestures(
         val (cx, cy) = centroid()
         lastCx = cx
         lastCy = cy
+        twoStartDist = spread()
+        lastDist = twoStartDist
+        zooming = false
+        scrolling = false
+    }
+
+    /** Distance between the first two fingers. */
+    private fun spread(): Float {
+        val pts = fingers.values.take(2)
+        if (pts.size < 2) return 0f
+        return hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1])
     }
 
     private fun scroll() {
@@ -307,9 +329,24 @@ class Gestures(
         val dy = cy - lastCy
         lastCx = cx
         lastCy = cy
+        val dist = spread()
+        // Fingers moving apart or together: a pinch. Decided once per
+        // gesture, so a scroll never turns into a zoom halfway.
+        if (!zooming && !scrolling && mode == Mode.TRACKPAD &&
+            abs(dist - twoStartDist) > PINCH_DP * density) {
+            zooming = true
+            twoMoved = true
+            lastDist = dist
+        }
+        if (zooming) {
+            if (lastDist > 0f && dist > 0f) sink.zoom(dist / lastDist, cx, cy, dx, dy)
+            lastDist = dist
+            return
+        }
         twoTravel += abs(dx) + abs(dy)
         if (twoTravel > slop) twoMoved = true
         if (!twoMoved) return
+        scrolling = true
         // Content follows the fingers, like scrolling on the tablet itself.
         val v = dy / scrollStep
         val h = -dx / scrollStep
@@ -351,6 +388,7 @@ class Gestures(
     companion object {
         const val SLOP_DP = 8f
         const val SCROLL_STEP_DP = 40f
+        const val PINCH_DP = 24f
         const val LONG_PRESS_MS = 500L
         const val TAP_MS = 250L
         const val DOUBLE_TAP_MS = 350L

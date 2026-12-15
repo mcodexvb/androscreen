@@ -67,6 +67,33 @@ class MainActivity : Activity(), Session.Ui {
     private var drawing = false
     /** View-only: touches and the pen don't reach the PC. */
     private var locked = false
+
+    // Pinch zoom of the picture (trackpad mode): the video and the drawing
+    // layer are scaled by [zoomScale] from their top-left corner and moved by
+    // ([zoomTx], [zoomTy]) view pixels. Touches still land on the right spot,
+    // because Android maps them back through the views' transform.
+    private var zoomScale = 1f
+    private var zoomTx = 0f
+    private var zoomTy = 0f
+
+    private fun applyZoom() {
+        val w = surfaceView.width.toFloat()
+        val h = surfaceView.height.toFloat()
+        zoomScale = zoomScale.coerceIn(1f, MAX_ZOOM)
+        if (zoomScale < 1.02f) zoomScale = 1f
+        zoomTx = zoomTx.coerceIn(minOf(0f, w - w * zoomScale), 0f)
+        zoomTy = zoomTy.coerceIn(minOf(0f, h - h * zoomScale), 0f)
+        for (v in listOf<View>(surfaceView, drawLayer)) {
+            v.pivotX = 0f; v.pivotY = 0f
+            v.scaleX = zoomScale; v.scaleY = zoomScale
+            v.translationX = zoomTx; v.translationY = zoomTy
+        }
+    }
+
+    private fun resetZoom() {
+        zoomScale = 1f; zoomTx = 0f; zoomTy = 0f
+        if (::drawLayer.isInitialized) applyZoom()
+    }
     private var penWasPressed = false
 
     // Presentation mode.
@@ -328,6 +355,7 @@ class MainActivity : Activity(), Session.Ui {
                 QuickMenu.Item("Draw", { drawing }) { menu.close(); setDrawing(!drawing) },
                 QuickMenu.Item("Write", { writePanel.visibility == View.VISIBLE }) { menu.close(); toggleWrite() },
                 QuickMenu.Item("Present", { presenting }) { menu.close(); setPresenting(!presenting) },
+                QuickMenu.Item("Reset zoom", { zoomScale > 1f }) { resetZoom() },
                 QuickMenu.Item("Lock touch", { locked }) {
                     locked = !locked
                     gestures.cancel()
@@ -1372,6 +1400,7 @@ class MainActivity : Activity(), Session.Ui {
         val w = (vw * scale).toInt()
         val h = (vh * scale).toInt()
         if (lp.width == w && lp.height == h) return
+        resetZoom()
         lp.width = w
         lp.height = h
         lp.gravity = Gravity.CENTER
@@ -1406,14 +1435,18 @@ class MainActivity : Activity(), Session.Ui {
             return true
         }
         gestures.setSize(v.width, v.height)
+        // Gestures work in on-screen pixels, so a zoomed picture doesn't
+        // change pointer speed or the pinch.
+        fun sx(i: Int) = e.getX(i) * zoomScale + zoomTx
+        fun sy(i: Int) = e.getY(i) * zoomScale + zoomTy
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
-                gestures.down(e.getPointerId(i), e.getX(i), e.getY(i), e.eventTime)
+                gestures.down(e.getPointerId(i), sx(i), sy(i), e.eventTime)
             }
             MotionEvent.ACTION_MOVE -> {
                 val pts = HashMap<Int, FloatArray>()
-                for (i in 0 until e.pointerCount) pts[e.getPointerId(i)] = floatArrayOf(e.getX(i), e.getY(i))
+                for (i in 0 until e.pointerCount) pts[e.getPointerId(i)] = floatArrayOf(sx(i), sy(i))
                 gestures.move(pts)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
@@ -1514,6 +1547,15 @@ class MainActivity : Activity(), Session.Ui {
 
     /** Sends gesture output to the PC. */
     private inner class MouseOut : MouseSink {
+        override fun zoom(factor: Float, focusX: Float, focusY: Float, dx: Float, dy: Float) {
+            val next = (zoomScale * factor).coerceIn(1f, MAX_ZOOM)
+            val f = next / zoomScale
+            // Keep the spot between the fingers under the fingers.
+            zoomTx = focusX - f * (focusX - zoomTx) + dx
+            zoomTy = focusY - f * (focusY - zoomTy) + dy
+            zoomScale = next
+            applyZoom()
+        }
         override fun combo(action: Int, mods: Int, key: Int) {
             Session.client?.sendCombo(action, mods, key)
         }
@@ -1543,6 +1585,7 @@ class MainActivity : Activity(), Session.Ui {
     }
 
     companion object {
+        private const val MAX_ZOOM = 4f
         private const val PICK_FILES = 7
         private const val CAPTURE_PERMISSION = 11
         private val BACKGROUND = Color.rgb(11, 15, 25)

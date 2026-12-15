@@ -12,6 +12,11 @@ class GesturesTest {
         override fun button(button: Int, down: Boolean) { events += "${if (down) "down" else "up"} $button" }
         override fun wheel(vertical: Float, horizontal: Float) { events += "wheel" }
         override fun combo(action: Int, mods: Int, key: Int) { events += "combo $action $mods $key" }
+        var zoom = 1f
+        override fun zoom(factor: Float, focusX: Float, focusY: Float, dx: Float, dy: Float) {
+            zoom *= factor
+            events += "zoom"
+        }
         fun buttons() = events.filter { it.startsWith("down") || it.startsWith("up") }
     }
 
@@ -149,5 +154,34 @@ class GesturesTest {
         g.move(mapOf(0 to pt(100f, 200f), 1 to pt(120f, 200f), 2 to pt(140f, 200f)))
         g.up(0, 500); g.up(1, 510); g.up(2, 520)
         assertEquals(listOf("combo 0 8 68"), log.events.filter { it.startsWith("combo") })
+    }
+
+    @Test
+    fun trackpadPinchZoomsInsteadOfScrolling() {
+        val (g, log, _) = setup(Gestures.Mode.TRACKPAD)
+        g.down(0, 400f, 250f, 0)
+        g.down(1, 600f, 250f, 10)
+        g.move(mapOf(0 to pt(350f, 250f), 1 to pt(650f, 250f)))
+        g.move(mapOf(0 to pt(300f, 250f), 1 to pt(700f, 250f)))
+        g.up(0, 400)
+        g.up(1, 410)
+        assertTrue(log.events.contains("zoom"))
+        assertTrue(log.events.none { it == "wheel" })
+        assertTrue(log.buttons().isEmpty())
+        // From 300 px apart (when the pinch was recognised) to 400 px.
+        assertEquals(4f / 3f, log.zoom, 0.01f)
+    }
+
+    @Test
+    fun trackpadTwoFingerDragStillScrolls() {
+        val (g, log, _) = setup(Gestures.Mode.TRACKPAD)
+        g.down(0, 400f, 200f, 0)
+        g.down(1, 600f, 200f, 10)
+        g.move(mapOf(0 to pt(400f, 260f), 1 to pt(600f, 260f)))
+        g.move(mapOf(0 to pt(400f, 320f), 1 to pt(600f, 320f)))
+        g.up(0, 400)
+        g.up(1, 410)
+        assertTrue(log.events.contains("wheel"))
+        assertTrue(log.events.none { it == "zoom" })
     }
 }
