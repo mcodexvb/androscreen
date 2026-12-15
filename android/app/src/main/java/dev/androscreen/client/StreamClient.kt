@@ -414,7 +414,10 @@ class StreamClient(
                 }
             }
         } catch (e: Throwable) {
-            if (running.get()) error = e
+            if (running.get()) {
+                error = e
+                Log.w(TAG, "connection ended", e)
+            }
         } finally {
             running.set(false)
             try { socket?.close() } catch (ignored: Exception) {}

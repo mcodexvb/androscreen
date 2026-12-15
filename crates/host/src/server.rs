@@ -838,9 +838,12 @@ fn read_loop(
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
-            Ok(None) => return,
+            Ok(None) => {
+                log::info!("the tablet closed the connection");
+                return;
+            }
             Err(e) => {
-                log::debug!("read error: {e}");
+                log::warn!("reading from the tablet failed: {e}");
                 return;
             }
         };
