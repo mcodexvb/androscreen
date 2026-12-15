@@ -22,8 +22,9 @@ class PcSoundPlayer(private val rate: Int, private val channels: Int, private va
     fun frame(data: ByteArray) {
         if (!running) return
         queue.offer(data)
-        // About half a second waiting: drop the oldest.
-        while (queue.size > MAX_QUEUED) queue.poll()
+        // Far behind (the phone was busy): skip back to a short buffer, once,
+        // instead of clipping a frame here and there (that crackles).
+        if (queue.size > MAX_QUEUED) while (queue.size > PREFILL) queue.poll()
     }
 
     fun stop() {
@@ -46,8 +47,16 @@ class PcSoundPlayer(private val rate: Int, private val channels: Int, private va
             val info = MediaCodec.BufferInfo()
             var pts = 0L
             var pcm = ByteArray(0)
+            // A small cushion against Wi-Fi jitter: wait for a few frames
+            // before playing, and again after running dry.
+            var waiting = true
             while (running) {
-                val data = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                if (waiting) {
+                    if (queue.size < PREFILL) { Thread.sleep(10); continue }
+                    waiting = false
+                }
+                val data = queue.poll(200, TimeUnit.MILLISECONDS)
+                if (data == null) { waiting = true; continue }
                 val inIndex = codec.dequeueInputBuffer(20_000)
                 if (inIndex >= 0) {
                     val buf = codec.getInputBuffer(inIndex)!!
@@ -102,12 +111,15 @@ class PcSoundPlayer(private val rate: Int, private val channels: Int, private va
                 .setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .build())
-            .setBufferSizeInBytes(maxOf(min * 2, rate * channels * 2 / 10))
+            .setBufferSizeInBytes(maxOf(min * 4, rate * channels * 2 / 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
 
     companion object {
-        private const val MAX_QUEUED = 24
+        /** About 1 s of AAC frames (1024 samples each). */
+        private const val MAX_QUEUED = 45
+        /** About 130 ms. */
+        private const val PREFILL = 6
     }
 }

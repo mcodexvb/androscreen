@@ -1025,6 +1025,33 @@ pub fn write_raw<W: Write>(w: &mut W, ty: u8, payload: &[u8]) -> io::Result<()> 
     w.write_all(payload)
 }
 
+/// A whole message arrived but its contents didn't make sense. The stream
+/// is still in step (the payload was read), so a reader may skip it.
+#[derive(Debug)]
+pub struct Malformed {
+    pub message_type: u8,
+    pub error: String,
+}
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "malformed message 0x{:02x}: {}",
+            self.message_type, self.error
+        )
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+impl Malformed {
+    /// The [`Malformed`] inside an error from [`read_message`], if that's what it is.
+    pub fn of(e: &io::Error) -> Option<&Malformed> {
+        e.get_ref().and_then(|i| i.downcast_ref::<Malformed>())
+    }
+}
+
 /// Read one framed message. Returns `Ok(None)` on a clean end of stream.
 pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
     read_message_max(r, MAX_PAYLOAD)
@@ -1047,7 +1074,15 @@ pub fn read_message_max<R: Read>(r: &mut R, max: usize) -> io::Result<Option<Mes
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    Message::parse(header[0], &payload).map(Some)
+    Message::parse(header[0], &payload).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            Malformed {
+                message_type: header[0],
+                error: e.to_string(),
+            },
+        )
+    })
 }
 
 fn bytes32(p: &[u8]) -> io::Result<[u8; 32]> {
@@ -1309,5 +1344,16 @@ mod media_key_tests {
             assert_eq!(Message::parse(t, &p).unwrap(), Message::Key(key));
         }
         assert!(Key::from_u8(33).is_none());
+    }
+
+    #[test]
+    fn a_malformed_message_can_be_skipped() {
+        let mut buf = Vec::new();
+        write_raw(&mut buf, msg_type::MIC_STATE, b"not json").unwrap();
+        write_message(&mut buf, &Message::Ping(7)).unwrap();
+        let mut r = io::Cursor::new(buf);
+        let e = read_message(&mut r).unwrap_err();
+        assert_eq!(Malformed::of(&e).unwrap().message_type, msg_type::MIC_STATE);
+        assert_eq!(read_message(&mut r).unwrap(), Some(Message::Ping(7)));
     }
 }

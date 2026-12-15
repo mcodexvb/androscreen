@@ -6,5 +6,5 @@ members = ["crates/protocol", "crates/camshare", "crates/host", "crates/vcam", "
 default-members = ["crates/protocol", "crates/camshare", "crates/host", "crates/vcam", "crates/punch"]
 
 [workspace.package]
-version = "0.3.30"
+version = "0.3.31"
 edition = "2021"

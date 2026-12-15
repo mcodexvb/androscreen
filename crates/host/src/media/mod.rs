@@ -31,10 +31,10 @@ pub const OUT_H: usize = camshare::HEIGHT as usize;
 const MAX_SIDE: usize = 4096;
 /// Most audio buffered for the PC, in milliseconds; more is dropped.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const MAX_AUDIO_MS: usize = 300;
+pub const MAX_AUDIO_MS: usize = 500;
 /// Audio buffered before playback starts, in milliseconds.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const PREBUFFER_MS: usize = 60;
+pub const PREBUFFER_MS: usize = 120;
 
 pub enum MediaEvent {
     CameraState(CaptureState),

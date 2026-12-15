@@ -835,12 +835,23 @@ fn read_loop(
     let mut muted: Option<crate::pcaudio::speakers::MutedSpeakers> = None;
     let audio_tx = std::sync::Mutex::new(tx.clone());
     let audio_tx = Arc::new(audio_tx);
+    let mut skipped = 0u32;
     loop {
         let msg = match read_message(&mut reader) {
             Ok(Some(m)) => m,
             Ok(None) => {
                 log::info!("the tablet closed the connection");
                 return;
+            }
+            // A message that didn't make sense: skip it, the rest of the
+            // stream is fine (a newer or buggy tablet app shouldn't end
+            // the session).
+            Err(e) if androscreen_protocol::Malformed::of(&e).is_some() => {
+                skipped += 1;
+                if skipped <= 20 {
+                    log::warn!("ignoring a message from the tablet: {e}");
+                }
+                continue;
             }
             Err(e) => {
                 log::warn!("reading from the tablet failed: {e}");
