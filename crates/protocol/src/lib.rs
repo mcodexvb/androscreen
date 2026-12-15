@@ -82,6 +82,9 @@ pub mod msg_type {
     /// Client -> host, 1 byte: 1 = the phone can't show video right now
     /// (minimized), so stop sending it; 0 = resume.
     pub const VIDEO_PAUSE: u8 = 0x41;
+    /// Client -> host, width u32 BE, height u32 BE: the tablet turned (portrait
+    /// or landscape); its screen is now this size.
+    pub const SCREEN_SIZE: u8 = 0x42;
     /// Client -> host, [`super::MouseEvent`].
     pub const MOUSE: u8 = 0x21;
     /// Client -> host, UTF-8 text typed on the phone's keyboard.
@@ -746,6 +749,8 @@ pub enum Message {
     AuthProof(Vec<u8>),
     PairResult(PairResult),
     VideoPause(bool),
+    /// The tablet's screen size after it turned.
+    ScreenSize(u32, u32),
     Mouse(MouseEvent),
     Text(String),
     Key(Key),
@@ -820,6 +825,11 @@ impl Message {
                 serde_json::to_vec(r).map_err(io::Error::other)?,
             ),
             Message::VideoPause(p) => (VIDEO_PAUSE, vec![*p as u8]),
+            Message::ScreenSize(w, h) => {
+                let mut p = w.to_be_bytes().to_vec();
+                p.extend_from_slice(&h.to_be_bytes());
+                (SCREEN_SIZE, p)
+            }
             Message::Mouse(m) => (MOUSE, m.encode()),
             Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
             Message::Key(k) => (KEY, vec![*k as u8]),
@@ -919,6 +929,11 @@ impl Message {
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
             VIDEO_PAUSE => Message::VideoPause(payload.first().copied().unwrap_or(0) == 1),
+            SCREEN_SIZE if payload.len() == 8 => Message::ScreenSize(
+                u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                u32::from_be_bytes(payload[4..].try_into().unwrap()),
+            ),
+            SCREEN_SIZE => return Err(invalid("screen size has wrong size")),
             MOUSE => Message::Mouse(MouseEvent::decode(payload)?),
             TEXT => Message::Text(
                 String::from_utf8(payload.to_vec()).map_err(|_| invalid("text is not UTF-8"))?,
@@ -1355,5 +1370,12 @@ mod media_key_tests {
         let e = read_message(&mut r).unwrap_err();
         assert_eq!(Malformed::of(&e).unwrap().message_type, msg_type::MIC_STATE);
         assert_eq!(read_message(&mut r).unwrap(), Some(Message::Ping(7)));
+    }
+
+    #[test]
+    fn screen_size_round_trips() {
+        let m = Message::ScreenSize(1220, 2712);
+        let (t, p) = m.type_and_payload().unwrap();
+        assert_eq!(Message::parse(t, &p).unwrap(), m);
     }
 }

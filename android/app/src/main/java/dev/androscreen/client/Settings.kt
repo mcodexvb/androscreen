@@ -9,6 +9,14 @@ class Settings(context: Context) {
     /** Fingers work as a laptop trackpad (default) or as a touchscreen. The pen is always a pen. */
     enum class InputMode(val label: String) { TRACKPAD("Trackpad"), TOUCH("Touch") }
 
+    /** How the screen stands: sideways (default), upright, or turning with the device. */
+    enum class Orientation(val label: String) { LANDSCAPE("Landscape"), PORTRAIT("Portrait"), AUTO("Auto-rotate") }
+
+    var orientation: Orientation
+        get() = runCatching { Orientation.valueOf(prefs.getString("orientation", "LANDSCAPE")!!) }
+            .getOrDefault(Orientation.LANDSCAPE)
+        set(v) = prefs.edit().putString("orientation", v.name).apply()
+
     var inputMode: InputMode
         get() = runCatching { InputMode.valueOf(prefs.getString("input_mode_v2", "TRACKPAD")!!) }
             .getOrDefault(InputMode.TRACKPAD)

@@ -136,6 +136,7 @@ class MainActivity : Activity(), Session.Ui {
         Session.init(this)
         settings = Settings(this)
         inputMode = settings.inputMode
+        applyOrientation()
         // Draw under the status and navigation bars (and any camera cutout), so
         // the video can use every pixel once the bars are hidden.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -422,6 +423,9 @@ class MainActivity : Activity(), Session.Ui {
                 }) else emptyList()) + listOf(
             ) + (if (Session.displays.size > 1) listOf(
                 QuickMenu.Item("Switch screen") { menu.close(); chooseDisplay() }) else emptyList())),
+            QuickMenu.Section("Screen", Settings.Orientation.values().map { o ->
+                QuickMenu.Item(o.label, { settings.orientation == o }) { setOrientation(o) }
+            }),
             QuickMenu.Section("Session", listOf(
                 QuickMenu.Item("Minimize") { menu.close(); minimize() },
                 QuickMenu.Item("Settings") { menu.close(); showSettings() },
@@ -918,6 +922,12 @@ class MainActivity : Activity(), Session.Ui {
         }
         status.setTextColor(if (s == Session.State.CONNECTING) TEXT_DIM else Color.rgb(252, 165, 165))
         cancelButton.visibility = if (s == Session.State.CONNECTING) View.VISIBLE else View.GONE
+        if (live && !wasLive) {
+            // A reconnect may have greeted the PC with an older size.
+            sentSize = null
+            root.post { reportScreenSize() }
+        }
+        wasLive = live
         if (live) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             enterImmersive()
@@ -970,6 +980,7 @@ class MainActivity : Activity(), Session.Ui {
             "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi,
             q.maxKbps, q.maxFps)
         lastRtt = -1
+        sentSize = size
         Session.connect(host, port, info, fingerprint)
     }
 
@@ -981,6 +992,7 @@ class MainActivity : Activity(), Session.Ui {
             "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi,
             q.maxKbps, q.maxFps)
         lastRtt = -1
+        sentSize = size
         Session.connectTunnel(name, fingerprint, info)
     }
 
@@ -1139,7 +1151,36 @@ class MainActivity : Activity(), Session.Ui {
             windowManager.defaultDisplay.getRealMetrics(m)
             m.widthPixels to m.heightPixels
         }
-        return maxOf(w, h) to minOf(w, h)
+        // Landscape only: always report it sideways (the activity may not
+        // have turned yet). Otherwise the size as the screen stands now.
+        return if (settings.orientation == Settings.Orientation.LANDSCAPE) maxOf(w, h) to minOf(w, h) else w to h
+    }
+
+    private fun applyOrientation() {
+        requestedOrientation = when (settings.orientation) {
+            Settings.Orientation.LANDSCAPE -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            Settings.Orientation.PORTRAIT -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            Settings.Orientation.AUTO -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        }
+    }
+
+    private fun setOrientation(o: Settings.Orientation) {
+        settings.orientation = o
+        applyOrientation()
+        menu.refresh()
+    }
+
+    /** Tells the PC when the screen turned, so the picture (and a second screen) turns too. */
+    private var sentSize: Pair<Int, Int>? = null
+    private var wasLive = false
+
+    private fun reportScreenSize() {
+        val c = Session.client ?: return
+        if (Session.state != Session.State.STREAMING || inPip) return
+        val size = screenSize()
+        if (size == sentSize) return
+        sentSize = size
+        c.sendScreenSize(size.first, size.second)
     }
 
     // --- pairing (called on the connection thread) ---
@@ -1384,7 +1425,7 @@ class MainActivity : Activity(), Session.Ui {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        root.post { layoutSurface() }
+        root.post { layoutSurface(); reportScreenSize() }
         Session.displayRotated()
     }
 

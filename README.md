@@ -253,6 +253,13 @@ on the tablet and turned back on when it stops or the tablet disconnects. (A
 few audio drivers also silence the recording when muted; then turn Sound only
 here off.)
 
+### Portrait
+
+Quick menu > **Screen**: **Landscape** (default), **Portrait**, or
+**Auto-rotate**. In second-screen mode the PC turns the virtual monitor with
+the tablet, so it becomes a tall monitor when held upright; in mirror mode
+the picture just fits the new shape.
+
 ### Zoom (trackpad mode)
 
 Pinch on the tablet to zoom into the PC's picture (up to 4×) and move the

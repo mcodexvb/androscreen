@@ -283,6 +283,8 @@ enum Incoming {
     Audio(Message, Arc<std::sync::atomic::AtomicUsize>),
     KeyframeRequest,
     Pause(bool),
+    /// The tablet turned: its screen is now this size.
+    ScreenSize(u32, u32),
     Screenshot,
     SelectDisplay(usize),
     /// Tell the phone something (a file arrived, a screenshot was saved).
@@ -496,6 +498,9 @@ fn serve(
         files: share::FileSender::default(),
         device_key,
         unlock_sink,
+        monitor: virtual_monitor
+            .as_ref()
+            .map(|v| v.device_name().to_string()),
     };
 
     let result = stream_loop(
@@ -799,6 +804,9 @@ struct Extras {
     #[cfg_attr(not(windows), allow(dead_code))]
     device_key: Option<String>,
     unlock_sink: UnlockSink,
+    /// Extend mode: the virtual monitor, which turns with the tablet.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    monitor: Option<String>,
 }
 
 fn read_loop(
@@ -888,6 +896,9 @@ fn read_loop(
             Message::UnlockProof(sig) => Incoming::UnlockProof(sig),
             Message::RequestKeyframe => Incoming::KeyframeRequest,
             Message::VideoPause(p) => Incoming::Pause(p),
+            Message::ScreenSize(w, h) if (100..=8192).contains(&w) && (100..=8192).contains(&h) => {
+                Incoming::ScreenSize(w, h)
+            }
             Message::Touch(t) => {
                 if !perms.control() {
                     continue;
@@ -1168,7 +1179,7 @@ fn stream_loop<W: Write>(
     rx: &mpsc::Receiver<Incoming>,
     closed: &AtomicBool,
     args: &Args,
-    phone: (u32, u32),
+    mut phone: (u32, u32),
     touch_area: &input::SharedRect,
     ctl: &Control,
     extras: &mut Extras,
@@ -1383,6 +1394,21 @@ fn stream_loop<W: Write>(
                                 )?;
                             }
                         }
+                    }
+                }
+                Incoming::ScreenSize(pw, ph) => {
+                    if (pw, ph) != phone {
+                        log::info!("the tablet turned: {pw}x{ph}");
+                        phone = (pw, ph);
+                        // Extend mode: turn the virtual monitor too, so it
+                        // fills the tablet upright or sideways.
+                        if let Some(name) = &extras.monitor {
+                            if let Err(e) = crate::extend::resize(name, pw & !1, ph & !1) {
+                                log::warn!("could not turn the virtual monitor: {e:#}");
+                            }
+                        }
+                        refit = true;
+                        last_sent = Instant::now() - IDLE_REFRESH;
                     }
                 }
                 Incoming::Pause(p) => {

@@ -44,7 +44,11 @@ impl VirtualMonitor {
         }
         // Without its settings file the driver uses its built-in modes; the
         // closest one is used then.
-        let settings_changed = settings.exists() && ensure_resolution(&settings, width, height);
+        // Both ways round, so the tablet can turn later without restarting
+        // the driver.
+        let settings_changed = settings.exists()
+            && (ensure_resolution(&settings, width, height)
+                | ensure_resolution(&settings, height, width));
         if !settings.exists() {
             log::warn!(
                 "{} not found; the virtual monitor uses the driver's built-in resolutions",
@@ -574,6 +578,15 @@ fn pick_mode(modes: &[(u32, u32, u32)], width: u32, height: u32) -> Option<(u32,
 /// there (the installer puts it there) or Windows lists its display.
 pub fn driver_installed() -> bool {
     settings_path().exists() || driver_file_present() || list_adapters().iter().any(is_vdd_adapter)
+}
+
+/// Turns the virtual monitor `device` (portrait or landscape) to
+/// `width`x`height`.
+pub fn resize(device: &str, width: u32, height: u32) -> Result<()> {
+    set_mode(device, width, height)?;
+    // Give Windows a moment to finish the mode switch before capturing.
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
 }
 
 #[cfg(test)]

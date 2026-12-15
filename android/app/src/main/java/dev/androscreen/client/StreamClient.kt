@@ -243,6 +243,11 @@ class StreamClient(
         }, "androscreen-file").start()
     }
 
+    /** The device turned: its screen is now [w]x[h] (the PC turns the second screen too). */
+    fun sendScreenSize(w: Int, h: Int) {
+        send(Protocol.SCREEN_SIZE, java.nio.ByteBuffer.allocate(8).putInt(w).putInt(h).array())
+    }
+
     fun sendKey(key: Int) {
         send(Protocol.KEY, byteArrayOf(key.toByte()))
     }

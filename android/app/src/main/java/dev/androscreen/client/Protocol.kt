@@ -19,6 +19,7 @@ object Protocol {
     const val VIDEO: Int = 0x10
     const val TOUCH: Int = 0x20
     const val VIDEO_PAUSE: Int = 0x41
+    const val SCREEN_SIZE: Int = 0x42
     const val MOUSE: Int = 0x21
     const val TEXT: Int = 0x22
     const val KEY: Int = 0x23
