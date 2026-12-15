@@ -140,7 +140,7 @@ fn install_display_driver() -> Result<String, String> {
             ])
             .spawn()
             .map_err(|e| format!("could not start winget: {e}"))?;
-        Ok("Follow the window that opened. When it's done, connect the tablet again.".into())
+        Ok("Follow the window that opened. If it added an app called Virtual Driver Control, open it and click Install. Then connect the tablet again.".into())
     }
     #[cfg(not(windows))]
     Err("The Virtual Display Driver is for Windows.".into())
