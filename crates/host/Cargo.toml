@@ -10,20 +10,31 @@ path = "src/main.rs"
 
 [dependencies]
 androscreen-protocol = { path = "../protocol" }
+androscreen-punch = { path = "../punch" }
+camshare = { package = "androscreen-camshare", path = "../camshare" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 log = "0.4"
 env_logger = "0.11"
 openh264 = "0.9"
+openh264-sys2 = "0.9"
+socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 getrandom = "0.3"
+ring = "0.17"
 sha2 = "0.11"
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+arboard = { version = "3", default-features = false }
+png = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+igd-next = { version = "0.18", default-features = false, features = ["io_sync"] }
+if-addrs = "0.16.0"
 
 [target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
 windows = { version = "0.62", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
@@ -32,8 +43,32 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_MediaFoundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ] }

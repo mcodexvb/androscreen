@@ -7,118 +7,233 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <img src="logo.png" alt="" class="logo">
-    <div class="title">
-      <h1>AndroScreen</h1>
-      <div class="sub">This PC: <strong id="pc-name">…</strong></div>
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="logo.png" alt="" class="logo">
+      <div>
+        <h1>AndroScreen</h1>
+        <div class="sub" id="pc-name">…</div>
+      </div>
     </div>
-    <button id="share-toggle" class="primary">Stop sharing</button>
-  </header>
-
-  <section class="status-card" id="status-card">
-    <span class="dot" id="status-dot"></span>
-    <div>
-      <div class="status-title" id="status-title">Starting…</div>
-      <div class="status-detail" id="status-detail"></div>
-      <div class="status-detail usb-note hidden" id="usb-note"></div>
+    <nav class="nav" role="tablist">
+      <button role="tab" data-tab="home" class="active">
+        <svg viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5M5.5 10v9.5h13V10"/></svg>Home</button>
+      <button role="tab" data-tab="display">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Display</button>
+      <button role="tab" data-tab="connection">
+        <svg viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg>Connection</button>
+      <button role="tab" data-tab="phones">
+        <svg viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></svg>Phones</button>
+      <button role="tab" data-tab="activity">
+        <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Activity</button>
+    </nav>
+    <div class="side-foot">
+      <button id="share-toggle" class="primary wide">Stop sharing</button>
+      <div class="version" id="version"></div>
     </div>
-  </section>
-  <div class="banner error hidden" id="error-banner"></div>
-
-  <nav class="tabs" role="tablist">
-    <button role="tab" data-tab="display" class="active">Display</button>
-    <button role="tab" data-tab="connection">Connection</button>
-    <button role="tab" data-tab="phones">Paired phones</button>
-    <button role="tab" data-tab="activity">Activity</button>
-  </nav>
+  </aside>
 
   <main>
-    <section class="tab" id="tab-display">
-      <div class="field">
-        <label>What the phone shows</label>
+    <div class="banner error hidden" id="error-banner"></div>
+
+    <section class="tab" id="tab-home">
+      <div class="card status-card" id="status-card">
+        <span class="dot" id="status-dot"></span>
+        <div class="grow">
+          <div class="status-title" id="status-title">Starting…</div>
+          <div class="status-detail" id="status-detail"></div>
+          <div class="status-detail usb-note hidden" id="usb-note"></div>
+        </div>
+      </div>
+
+      <div class="card connect-card" id="qr-box">
+        <div class="connect-text">
+          <h2>Connect a phone or tablet</h2>
+          <ol class="steps">
+            <li><span>1</span><div>Open <b>AndroScreen</b> on the tablet.</div></li>
+            <li><span>2</span><div>Tap <b>Scan QR code</b> and point it at this code.</div></li>
+            <li><span>3</span><div>Accept the tablet here the first time.</div></li>
+          </ol>
+          <p class="hint">Works on Wi-Fi and on a phone hotspot. You can also pick this PC from the list on the tablet.</p>
+        </div>
+        <button class="qr-tile" id="qr-open" title="Show larger">
+          <div id="qr"></div>
+          <span>Scan with AndroScreen</span>
+        </button>
+      </div>
+
+      <div class="card">
+        <h3>What the tablet shows</h3>
         <div class="choice">
           <label class="option"><input type="radio" name="mode" value="extend">
-            <span><strong>Second screen</strong><small>The phone becomes an extra monitor. Drag windows onto it.</small></span></label>
+            <span><strong>Second screen</strong><small>An extra monitor. Drag windows onto it.</small></span></label>
           <label class="option"><input type="radio" name="mode" value="mirror">
-            <span><strong>Mirror</strong><small>The phone shows the same picture as one of your monitors.</small></span></label>
+            <span><strong>Mirror</strong><small>The same picture as one of your monitors.</small></span></label>
         </div>
         <div class="hint hidden" id="extend-note">Second screen needs Windows and the free Virtual Display Driver.</div>
-      </div>
-      <div class="field" id="display-field">
-        <label for="display">Monitor to mirror</label>
-        <select id="display"></select>
-      </div>
-      <div class="row">
-        <div class="field">
-          <label for="fps">Frame rate</label>
-          <select id="fps">
-            <option value="24">24 fps</option><option value="30">30 fps</option>
-            <option value="45">45 fps</option><option value="60">60 fps</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="bitrate">Quality</label>
-          <select id="bitrate">
-            <option value="3000">Data saver (3 Mbit/s)</option>
-            <option value="8000">Balanced (8 Mbit/s)</option>
-            <option value="15000">High (15 Mbit/s)</option>
-            <option value="25000">Best (25 Mbit/s)</option>
-          </select>
+        <div class="notice hidden" id="vdd-missing">
+          <span>Second screen needs the free <b>Virtual Display Driver</b>, which isn't installed on this PC. Install it, then connect the tablet again. (winget may only add the "Virtual Driver Control" app: open it and click Install.) Mirror works without it.</span>
+          <button class="primary" id="vdd-install">Install it</button>
+          <button data-download="display">Download page</button>
+          <span class="hint" id="vdd-result"></span>
         </div>
       </div>
-      <label class="check"><input type="checkbox" id="allow-input">
-        <span>Let touch and pen on the phone control this PC</span></label>
+    </section>
+
+    <section class="tab hidden" id="tab-display">
+      <h2 class="page-title">Display</h2>
+      <div class="card">
+        <div class="field" id="display-field">
+          <label for="display">Monitor to mirror</label>
+          <select id="display"></select>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="fps">Frame rate</label>
+            <select id="fps">
+              <option value="24">24 fps</option><option value="30">30 fps</option>
+              <option value="45">45 fps</option><option value="60">60 fps</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bitrate">Quality</label>
+            <select id="bitrate">
+              <option value="3000">Data saver (3 Mbit/s)</option>
+              <option value="8000">Balanced (8 Mbit/s)</option>
+              <option value="15000">High (15 Mbit/s)</option>
+              <option value="25000">Best (25 Mbit/s)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="encoder">Encoder</label>
+            <select id="encoder">
+              <option value="auto">Automatic</option>
+              <option value="hardware">Graphics card</option>
+              <option value="software">Software</option>
+            </select>
+          </div>
+        </div>
+        <p class="hint" id="encoder-info">Automatic uses the graphics card's video encoder when there is one: less CPU and a sharper picture.</p>
+      </div>
+      <div class="card">
+        <label class="switch"><span>Let touch and pen on the tablet control this PC</span>
+          <input type="checkbox" id="allow-input"></label>
+        <label class="switch"><span>Share the clipboard<small>Text you copy on one appears on the other.</small></span>
+          <input type="checkbox" id="share-clipboard"></label>
+        <label class="switch"><span>Accept files from the tablet<small>Saved in Downloads\AndroScreen.</small></span>
+          <input type="checkbox" id="allow-files"></label>
+        <label class="switch"><span>Let the tablet play this PC's sound<small>Turned on from the tablet's menu (PC sound).</small></span>
+          <input type="checkbox" id="allow-sound"></label>
+        <p class="hint">These switches apply right away, also during a session.</p>
+      </div>
+      <div class="card">
+        <h3>Tablet camera and microphone</h3>
+        <p class="hint">Turn them on from the tablet's menu (Share &gt; Camera to PC, Mic to PC). Apps on this PC then see <b>AndroScreen Camera</b>, and <b>CABLE Output</b> as a microphone.</p>
+        <div class="inline"><button id="camera-setup">Set up camera</button> <button id="camera-remove" class="hidden">Remove camera</button> <span class="hint" id="camera-result"></span></div>
+        <p class="hint">The camera needs a one-time setup with an admin prompt. The microphone needs the free <b>VB-CABLE</b> driver from vb-audio.com.</p>
+        <div class="inline hidden" id="cable-missing"><span class="hint">VB-CABLE isn't installed, so the tablet's microphone can't reach apps yet.</span> <button data-download="cable">Download VB-CABLE</button></div>
+        <p class="hint hidden" id="cable-ok">VB-CABLE is installed.</p>
+      </div>
+      <div class="card">
+        <h3>Unlock from the tablet</h3>
+        <p class="hint">When this PC is locked (Win+L), a paired tablet can show the lock screen and you type your PIN or password there. A small Windows service does this, like AnyDesk's. Only tablets paired now are allowed, and only after you tap Unlock on the tablet.</p>
+        <div class="inline"><button id="unlock-setup">Set up unlocking</button> <button id="unlock-remove" class="hidden">Turn off</button> <span class="hint" id="unlock-result"></span></div>
+        <p class="hint">Needs one admin prompt. Set it up again after pairing another tablet.</p>
+      </div>
+      <div class="card">
+        <h3>Files</h3>
+        <p class="hint">Files from the tablet are saved in Downloads\AndroScreen, screenshots in Pictures\AndroScreen. To send files to the tablet, drop them on this window or:</p>
+        <div class="inline"><button id="send-files">Send files…</button> <span class="hint" id="send-result"></span></div>
+      </div>
     </section>
 
     <section class="tab hidden" id="tab-connection">
-      <label class="check"><input type="checkbox" id="wifi">
-        <span>Allow phones on Wi-Fi <small>Connections are encrypted, and each phone must be paired once.</small></span></label>
-      <label class="check"><input type="checkbox" id="discovery">
-        <span>Let phones on this network find this PC</span></label>
-      <label class="check"><input type="checkbox" id="usb">
-        <span>Allow phones on a USB cable <small>Needs USB debugging on the phone and Android platform-tools (adb) on this PC.</small></span></label>
-      <div class="field">
-        <label for="adb-path">adb location</label>
-        <input id="adb-path" type="text" spellcheck="false">
+      <h2 class="page-title">Connection</h2>
+      <div class="card">
+        <label class="switch"><span>Allow tablets on Wi-Fi<small>Encrypted. Each tablet pairs once.</small></span>
+          <input type="checkbox" id="wifi"></label>
+        <label class="switch"><span>Let tablets on this network find this PC</span>
+          <input type="checkbox" id="discovery"></label>
+        <label class="switch"><span>Allow paired tablets from the internet<small>Direct connection, no relay servers. New tablets still pair only on this network.</small></span>
+          <input type="checkbox" id="internet"></label>
+        <div class="sub-block hidden" id="internet-box">
+          <p class="hint" id="internet-status"></p>
+          <p class="hint">Rescan the code on Home with the tablet while it is on this network, so it learns these addresses.</p>
+        </div>
+        <div class="sub-block">
+          <p class="hint">On a phone's hotspot or this PC's Mobile hotspot, Windows often treats the network as public and blocks AndroScreen.</p>
+          <div class="inline"><button id="allow-networks">Allow on all networks</button> <span class="hint" id="allow-result"></span></div>
+        </div>
       </div>
-      <div class="field">
-        <label for="port">Port</label>
-        <input id="port" type="number" min="1024" max="65535">
+      <div class="card">
+        <h3>Pairing password</h3>
+        <p class="hint">Optional. A new tablet must type it, and both screens still show a code to compare. Tablets already paired don't need it.</p>
+        <div class="row">
+          <div class="field grow2">
+            <label for="pair-password">Password (leave empty for none)</label>
+            <input id="pair-password" type="password" autocomplete="new-password" spellcheck="false">
+          </div>
+        </div>
       </div>
-      <hr>
-      <label class="check"><input type="checkbox" id="autostart">
-        <span>Start AndroScreen when I sign in to Windows</span></label>
-      <label class="check"><input type="checkbox" id="share-on-launch">
-        <span>Start sharing when AndroScreen opens</span></label>
-      <p class="hint">Closing this window keeps AndroScreen running in the system tray. Use Quit in the tray menu to exit.</p>
+      <div class="card">
+        <label class="switch"><span>Allow tablets on a USB cable<small>Needs USB debugging on the tablet and adb on this PC.</small></span>
+          <input type="checkbox" id="usb"></label>
+        <div class="row">
+          <div class="field grow2">
+            <label for="adb-path">adb location</label>
+            <input id="adb-path" type="text" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="port">Port</label>
+            <input id="port" type="number" min="1024" max="65535">
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <label class="switch"><span>Start AndroScreen when I sign in to Windows</span>
+          <input type="checkbox" id="autostart"></label>
+        <label class="switch"><span>Start sharing when AndroScreen opens</span>
+          <input type="checkbox" id="share-on-launch"></label>
+        <p class="hint">Closing this window keeps AndroScreen running in the system tray. Use Quit in the tray menu to exit.</p>
+      </div>
     </section>
 
     <section class="tab hidden" id="tab-phones">
-      <p class="hint">Phones listed here connect without asking. Remove a phone to make it pair again.</p>
+      <h2 class="page-title">Paired phones and tablets</h2>
+      <p class="hint">These connect without asking. Remove one to make it pair again. To add one, scan the code on the Home page.</p>
       <ul class="list" id="paired-list"></ul>
-      <p class="hint">PC security code: <code id="fingerprint"></code><br>
-        The phone remembers this code and refuses to connect if it ever changes.</p>
+      <div class="card">
+        <h3>PC security code</h3>
+        <code class="fp" id="fingerprint"></code>
+        <p class="hint">Tablets remember this code and refuse to connect if it ever changes.</p>
+      </div>
     </section>
 
     <section class="tab hidden" id="tab-activity">
+      <h2 class="page-title">Activity</h2>
       <pre id="log"></pre>
     </section>
   </main>
 
-  <footer><span id="version"></span></footer>
+  <div class="modal hidden" id="qr-modal">
+    <div class="dialog qr-dialog">
+      <div id="qr-big"></div>
+      <p>Tap <b>Scan QR code</b> in AndroScreen on the tablet.</p>
+      <div class="actions"><button id="qr-close" class="primary">Done</button></div>
+    </div>
+  </div>
 
   <div class="modal hidden" id="pairing">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pair-title">
-      <h2 id="pair-title">Pair a new phone?</h2>
+      <h2 id="pair-title">Pair a new tablet?</h2>
       <p><strong id="pair-device"></strong> wants to use this PC as its screen.</p>
-      <p>Check that the phone shows the same code:</p>
+      <p>Accept only if the tablet shows this same code:</p>
       <div class="code" id="pair-code"></div>
-      <p class="hint">Only accept if the codes match and you are pairing this phone right now.
+      <p class="hint">Only accept if you are pairing this tablet right now.
         <span id="pair-timer"></span></p>
       <div class="actions">
         <button id="pair-decline">Decline</button>
-        <button id="pair-accept" class="primary">Codes match, pair</button>
+        <button id="pair-accept" class="primary">Pair</button>
       </div>
     </div>
   </div>

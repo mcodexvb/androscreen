@@ -19,7 +19,7 @@ pub mod h264;
 pub mod pairing;
 
 /// Bumped on any incompatible change to the framing or message layout.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Default TCP port. With USB, `adb reverse tcp:27183 tcp:27183` makes the
 /// phone's `127.0.0.1:27183` reach the PC.
@@ -73,6 +73,76 @@ pub mod msg_type {
     pub const PAIR_CONFIRM: u8 = 0x53;
     /// Host -> client, JSON [`super::PairResult`].
     pub const PAIR_RESULT: u8 = 0x54;
+    /// Host -> client, 32 bytes: prove you hold the device key registered at
+    /// pairing (see `pairing::device_auth_message`).
+    pub const AUTH_CHALLENGE: u8 = 0x55;
+    /// Client -> host: ECDSA P-256 SHA-256 signature (DER) over that message.
+    pub const AUTH_PROOF: u8 = 0x56;
+
+    /// Client -> host, 1 byte: 1 = the phone can't show video right now
+    /// (minimized), so stop sending it; 0 = resume.
+    pub const VIDEO_PAUSE: u8 = 0x41;
+    /// Client -> host, width u32 BE, height u32 BE: the tablet turned (portrait
+    /// or landscape); its screen is now this size.
+    pub const SCREEN_SIZE: u8 = 0x42;
+    /// Client -> host, [`super::MouseEvent`].
+    pub const MOUSE: u8 = 0x21;
+    /// Client -> host, UTF-8 text typed on the phone's keyboard.
+    pub const TEXT: u8 = 0x22;
+    /// Client -> host, 1 byte [`super::Key`]: press and release a special key.
+    pub const KEY: u8 = 0x23;
+    /// Client -> host, 3 bytes [`super::KeyCombo`].
+    pub const KEY_COMBO: u8 = 0x24;
+    /// Both ways, UTF-8 text: the other side's clipboard changed.
+    pub const CLIPBOARD: u8 = 0x70;
+    /// Client -> host, empty: save a screenshot of the shared screen on the PC.
+    pub const SCREENSHOT: u8 = 0x71;
+    /// Host -> client, UTF-8: something to tell the user (e.g. where a file went).
+    pub const NOTICE: u8 = 0x72;
+    /// Both ways, JSON [`super::FileOffer`]: a file transfer starts.
+    pub const FILE_OFFER: u8 = 0x73;
+    /// Both ways: id u32 BE, then up to [`super::FILE_CHUNK`] bytes of the file.
+    pub const FILE_DATA: u8 = 0x74;
+    /// Both ways: id u32 BE, then 1 byte: 1 = complete, 0 = cancelled.
+    pub const FILE_END: u8 = 0x75;
+    /// Host -> client, JSON [`super::Displays`]: the PC's monitors, in mirror mode.
+    pub const DISPLAYS: u8 = 0x77;
+    /// Client -> host, 1 byte: mirror this monitor instead (index into DISPLAYS).
+    pub const SELECT_DISPLAY: u8 = 0x78;
+    /// Client -> host, [`super::InkEvent`]: ink drawn over the PC's screen.
+    pub const INK: u8 = 0x79;
+    /// Host -> client, JSON [`super::AppContext`]: the app in front on the PC changed.
+    pub const APP_CONTEXT: u8 = 0x7A;
+    /// Client -> host, JSON [`super::CaptureState`]: the phone's camera stream started or stopped.
+    pub const CAMERA_STATE: u8 = 0x80;
+    /// Client -> host, [`super::VideoPacket`]: H.264 from the phone's camera.
+    pub const CAMERA_VIDEO: u8 = 0x82;
+    /// Client -> host, JSON [`super::CaptureState`]: the phone's microphone started or stopped.
+    pub const MIC_STATE: u8 = 0x83;
+    /// Client -> host: pts u64 BE (µs), then 16-bit little-endian PCM.
+    pub const MIC_AUDIO: u8 = 0x85;
+    /// Client -> host, JSON [`super::CaptureState`]: play the PC's sound on the tablet, or stop.
+    pub const PC_AUDIO_STATE: u8 = 0x86;
+    /// Host -> client, JSON [`super::AudioConfig`]: the PC's sound starts in this format.
+    pub const PC_AUDIO_CONFIG: u8 = 0x87;
+    /// Host -> client: pts u64 BE (µs), then one raw AAC frame.
+    pub const PC_AUDIO: u8 = 0x88;
+    /// Client -> host, 1 byte: 1 = blank the PC's own monitors (privacy mode), 0 = show them.
+    pub const PRIVACY: u8 = 0x89;
+    /// Host -> client, JSON [`super::WakeInfo`]: how to wake this PC later.
+    pub const WAKE_INFO: u8 = 0x8A;
+    /// Host -> client, 1 byte: bit 0 = the PC is locked (Win+L), bit 1 =
+    /// it can be unlocked from the tablet (the unlock service is set up).
+    pub const PC_LOCKED: u8 = 0x90;
+    /// Client -> host, empty: the user tapped "Unlock" on the tablet.
+    pub const UNLOCK_REQUEST: u8 = 0x91;
+    /// Host -> client, 32 bytes from the PC's unlock service: sign
+    /// `pairing::unlock_message` with the device key.
+    pub const UNLOCK_CHALLENGE: u8 = 0x92;
+    /// Client -> host: ECDSA P-256 SHA-256 signature (DER) over that message.
+    pub const UNLOCK_PROOF: u8 = 0x93;
+    /// Host -> client, UTF-8 reason, sent just before the host ends the session.
+    pub const ERROR: u8 = 0x60;
 }
 
 /// First message from the phone: who it is and what it can show.
@@ -93,6 +163,19 @@ pub struct Hello {
     /// even if it sent a token.
     #[serde(default)]
     pub pair: bool,
+    /// The phone's data-use cap for video in kbit/s; the host uses the lower
+    /// of this and its own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate_kbps: Option<u32>,
+    /// The phone's frame-rate cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+    /// Hex X.509 SubjectPublicKeyInfo of the phone's device key (ECDSA
+    /// P-256, kept in the phone's secure hardware). Sent when pairing; the
+    /// PC then asks for a signature on every later connection, so a copied
+    /// token is useless without the phone itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 /// Outcome of pairing, sent by the host.
@@ -251,6 +334,397 @@ impl TouchEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseKind {
+    /// Move to `x`, `y` (0.0..=1.0 over the video frame).
+    MoveAbsolute = 0,
+    /// Move by `x`, `y` pixels of the PC's screen (trackpad mode).
+    MoveRelative = 1,
+    ButtonDown = 2,
+    ButtonUp = 3,
+    /// Vertical wheel, `amount` in notches; positive scrolls up.
+    Wheel = 4,
+    /// Horizontal wheel, `amount` in notches; positive scrolls right.
+    HWheel = 5,
+}
+
+impl TryFrom<u8> for MouseKind {
+    type Error = io::Error;
+    fn try_from(v: u8) -> io::Result<Self> {
+        Ok(match v {
+            0 => Self::MoveAbsolute,
+            1 => Self::MoveRelative,
+            2 => Self::ButtonDown,
+            3 => Self::ButtonUp,
+            4 => Self::Wheel,
+            5 => Self::HWheel,
+            _ => return Err(invalid("unknown mouse event")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButton {
+    Left = 1,
+    Right = 2,
+    Middle = 3,
+}
+
+impl MouseButton {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            3 => Some(Self::Middle),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InkKind {
+    /// A new stroke starts at `x`, `y` with `color` and `width`.
+    Begin = 0,
+    /// The current stroke continues to `x`, `y`.
+    Point = 1,
+    End = 2,
+    /// Remove the last stroke.
+    Undo = 3,
+    /// Remove all ink.
+    Clear = 4,
+}
+
+impl TryFrom<u8> for InkKind {
+    type Error = io::Error;
+    fn try_from(v: u8) -> io::Result<Self> {
+        Ok(match v {
+            0 => Self::Begin,
+            1 => Self::Point,
+            2 => Self::End,
+            3 => Self::Undo,
+            4 => Self::Clear,
+            _ => return Err(invalid("unknown ink event")),
+        })
+    }
+}
+
+/// Ink drawn on the phone and shown over the PC's screen (presentations).
+/// Layout: kind u8, color RGBA 4 bytes, 3 reserved, width f32 (a fraction of
+/// the video's width), x f32, y f32 (0.0..=1.0 over the video frame).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkEvent {
+    pub kind: InkKind,
+    pub color: [u8; 4],
+    pub width: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl InkEvent {
+    pub const SIZE: usize = 20;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(self.kind as u8);
+        out.extend_from_slice(&self.color);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(&self.width.to_be_bytes());
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.y.to_be_bytes());
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != Self::SIZE {
+            return Err(invalid("ink event has wrong size"));
+        }
+        let f = |i: usize| f32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        Ok(Self {
+            kind: InkKind::try_from(p[0])?,
+            color: [p[1], p[2], p[3], p[4]],
+            width: f(8),
+            x: f(12),
+            y: f(16),
+        })
+    }
+}
+
+/// Mouse input from the phone's mouse and trackpad modes.
+/// Layout: kind u8, button u8 (0 if none), 2 reserved bytes, x f32, y f32,
+/// amount f32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub button: Option<MouseButton>,
+    pub x: f32,
+    pub y: f32,
+    pub amount: f32,
+}
+
+impl MouseEvent {
+    pub const SIZE: usize = 16;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(self.kind as u8);
+        out.push(self.button.map_or(0, |b| b as u8));
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.y.to_be_bytes());
+        out.extend_from_slice(&self.amount.to_be_bytes());
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != Self::SIZE {
+            return Err(invalid("mouse event has wrong size"));
+        }
+        let f = |i: usize| f32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        Ok(Self {
+            kind: MouseKind::try_from(p[0])?,
+            button: MouseButton::from_u8(p[1]),
+            x: f(4),
+            y: f(8),
+            amount: f(12),
+        })
+    }
+}
+
+/// Keys the phone's keyboard can't send as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Key {
+    Backspace = 1,
+    Enter = 2,
+    Tab = 3,
+    Escape = 4,
+    Left = 5,
+    Right = 6,
+    Up = 7,
+    Down = 8,
+    Delete = 9,
+    Home = 10,
+    End = 11,
+    PageUp = 12,
+    PageDown = 13,
+    F1 = 14,
+    F2 = 15,
+    F3 = 16,
+    F4 = 17,
+    F5 = 18,
+    F6 = 19,
+    F7 = 20,
+    F8 = 21,
+    F9 = 22,
+    F10 = 23,
+    F11 = 24,
+    F12 = 25,
+    Space = 26,
+    /// Media keys: the PC's volume and its music/video player.
+    VolumeUp = 27,
+    VolumeDown = 28,
+    VolumeMute = 29,
+    PlayPause = 30,
+    NextTrack = 31,
+    PrevTrack = 32,
+}
+
+impl Key {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        use Key::*;
+        Some(match v {
+            1 => Backspace,
+            2 => Enter,
+            3 => Tab,
+            4 => Escape,
+            5 => Left,
+            6 => Right,
+            7 => Up,
+            8 => Down,
+            9 => Delete,
+            10 => Home,
+            11 => End,
+            12 => PageUp,
+            13 => PageDown,
+            14 => F1,
+            15 => F2,
+            16 => F3,
+            17 => F4,
+            18 => F5,
+            19 => F6,
+            20 => F7,
+            21 => F8,
+            22 => F9,
+            23 => F10,
+            24 => F11,
+            25 => F12,
+            26 => Space,
+            27 => VolumeUp,
+            28 => VolumeDown,
+            29 => VolumeMute,
+            30 => PlayPause,
+            31 => NextTrack,
+            32 => PrevTrack,
+            _ => return None,
+        })
+    }
+}
+
+/// Modifier bits of [`KeyCombo::mods`].
+pub mod mods {
+    pub const CTRL: u8 = 1;
+    pub const ALT: u8 = 2;
+    pub const SHIFT: u8 = 4;
+    pub const WIN: u8 = 8;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComboAction {
+    /// Press the modifiers and key, then release them all (a shortcut).
+    Tap = 0,
+    /// Press and keep holding (e.g. Alt while a three-finger swipe flips windows).
+    Down = 1,
+    /// Release what `Down` pressed.
+    Up = 2,
+}
+
+/// The key of a combination: nothing (modifiers only), a named key, or a
+/// letter/digit (uppercase ASCII).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComboKey {
+    None,
+    Named(Key),
+    Char(u8),
+}
+
+/// A keyboard shortcut from the phone's quick menu and gestures.
+/// Layout: action u8, mods u8, key u8 (0 = none, 1..=0x1f = [`Key`],
+/// '0'..='9' and 'A'..='Z' = that key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub action: ComboAction,
+    pub mods: u8,
+    pub key: ComboKey,
+}
+
+impl KeyCombo {
+    pub fn encode(&self) -> Vec<u8> {
+        let key = match self.key {
+            ComboKey::None => 0,
+            ComboKey::Named(k) => k as u8,
+            ComboKey::Char(c) => c,
+        };
+        vec![self.action as u8, self.mods, key]
+    }
+
+    pub fn decode(p: &[u8]) -> io::Result<Self> {
+        if p.len() != 3 {
+            return Err(invalid("key combo has wrong size"));
+        }
+        let action = match p[0] {
+            0 => ComboAction::Tap,
+            1 => ComboAction::Down,
+            2 => ComboAction::Up,
+            _ => return Err(invalid("unknown key combo action")),
+        };
+        let key = match p[2] {
+            0 => ComboKey::None,
+            c @ (b'0'..=b'9' | b'A'..=b'Z') => ComboKey::Char(c),
+            k => ComboKey::Named(Key::from_u8(k).ok_or_else(|| invalid("unknown key"))?),
+        };
+        Ok(Self {
+            action,
+            mods: p[1] & 0x0f,
+            key,
+        })
+    }
+}
+
+/// Largest file chunk either side sends in one FILE_DATA message.
+pub const FILE_CHUNK: usize = 128 * 1024;
+
+/// The PC's monitors the phone can switch between.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Displays {
+    pub names: Vec<String>,
+    pub current: u32,
+}
+
+/// The app in front on the PC, so the phone can offer tools for it. Only the
+/// program and its kind are sent, never window titles.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppContext {
+    /// Executable name, lowercase, e.g. "powerpnt.exe". Empty if unknown.
+    pub exe: String,
+    /// Friendly name, e.g. "PowerPoint".
+    pub name: String,
+    /// "presentation", "browser", "document", "spreadsheet", "drawing",
+    /// "pdf", "media", "code", "files" or "other".
+    pub kind: String,
+    /// A full-screen slide show is running.
+    #[serde(default)]
+    pub slideshow: bool,
+}
+
+/// The PC's network card addresses, for Wake-on-LAN.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WakeInfo {
+    /// "aa:bb:cc:dd:ee:ff", wired cards first.
+    pub macs: Vec<String>,
+    /// The cloud relay this PC waits on (https://…), if any: the tablet's
+    /// last resort when it can't reach the PC otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay: String,
+}
+
+/// Format of the PC's sound sent to the tablet.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioConfig {
+    /// "aac" (AAC-LC, raw frames).
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// The AAC AudioSpecificConfig (codec-specific data for the decoder).
+    pub asc: Vec<u8>,
+}
+
+/// The phone's camera or microphone stream started (`on`) or stopped; also
+/// the tablet asking for the PC's sound.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CaptureState {
+    pub on: bool,
+    /// Camera: picture size and how far to turn it clockwise to stand upright.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub rotation: u32,
+    #[serde(default)]
+    pub front: bool,
+    /// Microphone: sample rate and channels.
+    #[serde(default)]
+    pub rate: u32,
+    #[serde(default)]
+    pub channels: u32,
+    /// PC sound: mute the PC's own speakers while it plays on the tablet.
+    #[serde(default)]
+    pub mute_pc: bool,
+}
+
+/// Announces a file the sender is about to send.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileOffer {
+    pub id: u32,
+    /// File name only, no directories.
+    pub name: String,
+    pub size: u64,
+}
+
 /// A decoded message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -265,7 +739,61 @@ pub enum Message {
     PairNonce([u8; 32]),
     PairReveal([u8; 32]),
     PairConfirm(bool),
+    /// Like `PairCommit`, and the PC asks for its pairing password
+    /// (wire: `PAIR_COMMIT` with a 33rd byte, bit 0 set).
+    PairCommitPassword([u8; 32]),
+    /// The phone accepts and proves it knows the PC's password
+    /// (wire: `PAIR_CONFIRM` = 1 followed by `pairing::password_proof`).
+    PairConfirmPassword([u8; 32]),
+    AuthChallenge([u8; 32]),
+    AuthProof(Vec<u8>),
     PairResult(PairResult),
+    VideoPause(bool),
+    /// The tablet's screen size after it turned.
+    ScreenSize(u32, u32),
+    Mouse(MouseEvent),
+    Text(String),
+    Key(Key),
+    KeyCombo(KeyCombo),
+    Clipboard(String),
+    Screenshot,
+    Notice(String),
+    FileOffer(FileOffer),
+    FileData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    FileEnd {
+        id: u32,
+        complete: bool,
+    },
+    Displays(Displays),
+    SelectDisplay(u8),
+    Ink(InkEvent),
+    AppContext(AppContext),
+    CameraState(CaptureState),
+    CameraVideo(VideoPacket),
+    MicState(CaptureState),
+    MicAudio {
+        pts_us: u64,
+        pcm: Vec<u8>,
+    },
+    PcAudioState(CaptureState),
+    PcAudioConfig(AudioConfig),
+    PcAudio {
+        pts_us: u64,
+        data: Vec<u8>,
+    },
+    Privacy(bool),
+    WakeInfo(WakeInfo),
+    PcLocked {
+        locked: bool,
+        can_unlock: bool,
+    },
+    UnlockRequest,
+    UnlockChallenge([u8; 32]),
+    UnlockProof(Vec<u8>),
+    Error(String),
     /// A message type this build does not know; skipped for forward compatibility.
     Unknown(u8),
 }
@@ -288,10 +816,81 @@ impl Message {
             Message::PairNonce(b) => (PAIR_NONCE, b.to_vec()),
             Message::PairReveal(b) => (PAIR_REVEAL, b.to_vec()),
             Message::PairConfirm(ok) => (PAIR_CONFIRM, vec![*ok as u8]),
+            Message::PairCommitPassword(b) => (PAIR_COMMIT, [&b[..], &[1]].concat()),
+            Message::PairConfirmPassword(proof) => (PAIR_CONFIRM, [&[1], &proof[..]].concat()),
+            Message::AuthChallenge(c) => (AUTH_CHALLENGE, c.to_vec()),
+            Message::AuthProof(sig) => (AUTH_PROOF, sig.clone()),
             Message::PairResult(r) => (
                 PAIR_RESULT,
                 serde_json::to_vec(r).map_err(io::Error::other)?,
             ),
+            Message::VideoPause(p) => (VIDEO_PAUSE, vec![*p as u8]),
+            Message::ScreenSize(w, h) => {
+                let mut p = w.to_be_bytes().to_vec();
+                p.extend_from_slice(&h.to_be_bytes());
+                (SCREEN_SIZE, p)
+            }
+            Message::Mouse(m) => (MOUSE, m.encode()),
+            Message::Text(t) => (TEXT, t.as_bytes().to_vec()),
+            Message::Key(k) => (KEY, vec![*k as u8]),
+            Message::KeyCombo(c) => (KEY_COMBO, c.encode()),
+            Message::Clipboard(t) => (CLIPBOARD, t.as_bytes().to_vec()),
+            Message::Displays(d) => (DISPLAYS, serde_json::to_vec(d).map_err(io::Error::other)?),
+            Message::SelectDisplay(i) => (SELECT_DISPLAY, vec![*i]),
+            Message::Ink(e) => (INK, e.encode()),
+            Message::AppContext(c) => (
+                APP_CONTEXT,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::CameraState(c) => (
+                CAMERA_STATE,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::CameraVideo(v) => (CAMERA_VIDEO, v.encode()),
+            Message::MicState(c) => (MIC_STATE, serde_json::to_vec(c).map_err(io::Error::other)?),
+            Message::MicAudio { pts_us, pcm } => {
+                let mut p = Vec::with_capacity(8 + pcm.len());
+                p.extend_from_slice(&pts_us.to_be_bytes());
+                p.extend_from_slice(pcm);
+                (MIC_AUDIO, p)
+            }
+            Message::PcAudioState(c) => (
+                PC_AUDIO_STATE,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::PcAudioConfig(c) => (
+                PC_AUDIO_CONFIG,
+                serde_json::to_vec(c).map_err(io::Error::other)?,
+            ),
+            Message::PcAudio { pts_us, data } => {
+                let mut p = Vec::with_capacity(8 + data.len());
+                p.extend_from_slice(&pts_us.to_be_bytes());
+                p.extend_from_slice(data);
+                (PC_AUDIO, p)
+            }
+            Message::Privacy(on) => (PRIVACY, vec![*on as u8]),
+            Message::WakeInfo(w) => (WAKE_INFO, serde_json::to_vec(w).map_err(io::Error::other)?),
+            Message::PcLocked { locked, can_unlock } => {
+                (PC_LOCKED, vec![*locked as u8 | (*can_unlock as u8) << 1])
+            }
+            Message::UnlockRequest => (UNLOCK_REQUEST, Vec::new()),
+            Message::UnlockChallenge(c) => (UNLOCK_CHALLENGE, c.to_vec()),
+            Message::UnlockProof(sig) => (UNLOCK_PROOF, sig.clone()),
+            Message::Screenshot => (SCREENSHOT, Vec::new()),
+            Message::Notice(t) => (NOTICE, t.as_bytes().to_vec()),
+            Message::FileOffer(o) => (FILE_OFFER, serde_json::to_vec(o).map_err(io::Error::other)?),
+            Message::FileData { id, data } => {
+                let mut p = Vec::with_capacity(4 + data.len());
+                p.extend_from_slice(&id.to_be_bytes());
+                p.extend_from_slice(data);
+                (FILE_DATA, p)
+            }
+            Message::FileEnd { id, complete } => {
+                let mut p = id.to_be_bytes().to_vec();
+                p.push(*complete as u8);
+                (FILE_END, p)
+            }
+            Message::Error(e) => (ERROR, e.as_bytes().to_vec()),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
     }
@@ -314,11 +913,110 @@ impl Message {
             PING => Message::Ping(u64_payload(payload)?),
             PONG => Message::Pong(u64_payload(payload)?),
             REQUEST_KEYFRAME => Message::RequestKeyframe,
+            PAIR_COMMIT if payload.len() == 33 && payload[32] & 1 == 1 => {
+                Message::PairCommitPassword(bytes32(&payload[..32])?)
+            }
+            PAIR_COMMIT if payload.len() == 33 => Message::PairCommit(bytes32(&payload[..32])?),
             PAIR_COMMIT => Message::PairCommit(bytes32(payload)?),
             PAIR_NONCE => Message::PairNonce(bytes32(payload)?),
             PAIR_REVEAL => Message::PairReveal(bytes32(payload)?),
+            PAIR_CONFIRM if payload.len() == 33 && payload[0] == 1 => {
+                Message::PairConfirmPassword(bytes32(&payload[1..])?)
+            }
+            AUTH_CHALLENGE => Message::AuthChallenge(bytes32(payload)?),
+            AUTH_PROOF if payload.len() <= 80 => Message::AuthProof(payload.to_vec()),
+            AUTH_PROOF => return Err(invalid("signature too long")),
             PAIR_CONFIRM => Message::PairConfirm(payload.first().copied().unwrap_or(0) == 1),
             PAIR_RESULT => Message::PairResult(serde_json::from_slice(payload).map_err(json_err)?),
+            VIDEO_PAUSE => Message::VideoPause(payload.first().copied().unwrap_or(0) == 1),
+            SCREEN_SIZE if payload.len() == 8 => Message::ScreenSize(
+                u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                u32::from_be_bytes(payload[4..].try_into().unwrap()),
+            ),
+            SCREEN_SIZE => return Err(invalid("screen size has wrong size")),
+            MOUSE => Message::Mouse(MouseEvent::decode(payload)?),
+            TEXT => Message::Text(
+                String::from_utf8(payload.to_vec()).map_err(|_| invalid("text is not UTF-8"))?,
+            ),
+            KEY => match payload.first().copied().and_then(Key::from_u8) {
+                Some(k) => Message::Key(k),
+                None => Message::Unknown(KEY),
+            },
+            KEY_COMBO => match KeyCombo::decode(payload) {
+                Ok(c) => Message::KeyCombo(c),
+                Err(_) => Message::Unknown(KEY_COMBO),
+            },
+            DISPLAYS => Message::Displays(serde_json::from_slice(payload).map_err(json_err)?),
+            SELECT_DISPLAY => Message::SelectDisplay(payload.first().copied().unwrap_or(0)),
+            APP_CONTEXT => Message::AppContext(serde_json::from_slice(payload).map_err(json_err)?),
+            CAMERA_STATE => {
+                Message::CameraState(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            CAMERA_VIDEO => Message::CameraVideo(VideoPacket::decode(payload)?),
+            MIC_STATE => Message::MicState(serde_json::from_slice(payload).map_err(json_err)?),
+            MIC_AUDIO => {
+                if payload.len() < 8 {
+                    return Err(invalid("audio packet too short"));
+                }
+                Message::MicAudio {
+                    pts_us: u64::from_be_bytes(payload[..8].try_into().unwrap()),
+                    pcm: payload[8..].to_vec(),
+                }
+            }
+            PC_AUDIO_STATE => {
+                Message::PcAudioState(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            PC_AUDIO_CONFIG => {
+                Message::PcAudioConfig(serde_json::from_slice(payload).map_err(json_err)?)
+            }
+            PC_AUDIO => {
+                if payload.len() < 8 {
+                    return Err(invalid("audio packet too short"));
+                }
+                Message::PcAudio {
+                    pts_us: u64::from_be_bytes(payload[..8].try_into().unwrap()),
+                    data: payload[8..].to_vec(),
+                }
+            }
+            WAKE_INFO => Message::WakeInfo(serde_json::from_slice(payload).map_err(json_err)?),
+            PC_LOCKED => {
+                let b = payload.first().copied().unwrap_or(0);
+                Message::PcLocked {
+                    locked: b & 1 != 0,
+                    can_unlock: b & 2 != 0,
+                }
+            }
+            UNLOCK_REQUEST => Message::UnlockRequest,
+            UNLOCK_CHALLENGE => Message::UnlockChallenge(bytes32(payload)?),
+            UNLOCK_PROOF if payload.len() <= 80 => Message::UnlockProof(payload.to_vec()),
+            PRIVACY => Message::Privacy(payload.first().is_some_and(|&b| b != 0)),
+            INK => match InkEvent::decode(payload) {
+                Ok(e) => Message::Ink(e),
+                Err(_) => Message::Unknown(INK),
+            },
+            CLIPBOARD => Message::Clipboard(String::from_utf8_lossy(payload).into_owned()),
+            SCREENSHOT => Message::Screenshot,
+            NOTICE => Message::Notice(String::from_utf8_lossy(payload).into_owned()),
+            FILE_OFFER => Message::FileOffer(serde_json::from_slice(payload).map_err(json_err)?),
+            FILE_DATA => {
+                if payload.len() < 4 {
+                    return Err(invalid("file data too short"));
+                }
+                Message::FileData {
+                    id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                    data: payload[4..].to_vec(),
+                }
+            }
+            FILE_END => {
+                if payload.len() < 5 {
+                    return Err(invalid("file end too short"));
+                }
+                Message::FileEnd {
+                    id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                    complete: payload[4] == 1,
+                }
+            }
+            ERROR => Message::Error(String::from_utf8_lossy(payload).into_owned()),
             other => Message::Unknown(other),
         })
     }
@@ -342,8 +1040,42 @@ pub fn write_raw<W: Write>(w: &mut W, ty: u8, payload: &[u8]) -> io::Result<()> 
     w.write_all(payload)
 }
 
+/// A whole message arrived but its contents didn't make sense. The stream
+/// is still in step (the payload was read), so a reader may skip it.
+#[derive(Debug)]
+pub struct Malformed {
+    pub message_type: u8,
+    pub error: String,
+}
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "malformed message 0x{:02x}: {}",
+            self.message_type, self.error
+        )
+    }
+}
+
+impl std::error::Error for Malformed {}
+
+impl Malformed {
+    /// The [`Malformed`] inside an error from [`read_message`], if that's what it is.
+    pub fn of(e: &io::Error) -> Option<&Malformed> {
+        e.get_ref().and_then(|i| i.downcast_ref::<Malformed>())
+    }
+}
+
 /// Read one framed message. Returns `Ok(None)` on a clean end of stream.
 pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
+    read_message_max(r, MAX_PAYLOAD)
+}
+
+/// Like [`read_message`], refusing payloads over `max` bytes before reading
+/// them. Used before the other side has proved who it is, so a stranger
+/// can't make the PC set aside 16 MB per connection.
+pub fn read_message_max<R: Read>(r: &mut R, max: usize) -> io::Result<Option<Message>> {
     let mut header = [0u8; 5];
     match r.read_exact(&mut header[..1]) {
         Ok(()) => {}
@@ -352,12 +1084,20 @@ pub fn read_message<R: Read>(r: &mut R) -> io::Result<Option<Message>> {
     }
     r.read_exact(&mut header[1..])?;
     let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max.min(MAX_PAYLOAD) {
         return Err(invalid("payload too large"));
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    Message::parse(header[0], &payload).map(Some)
+    Message::parse(header[0], &payload).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            Malformed {
+                message_type: header[0],
+                error: e.to_string(),
+            },
+        )
+    })
 }
 
 fn bytes32(p: &[u8]) -> io::Result<[u8; 32]> {
@@ -395,11 +1135,117 @@ mod tests {
             density_dpi: 420,
             token: Some("ab".into()),
             pair: true,
+            max_bitrate_kbps: Some(2000),
+            max_fps: None,
+            device_key: Some("04ab".into()),
         }));
         roundtrip(Message::PairCommit([1; 32]));
+        roundtrip(Message::Mouse(MouseEvent {
+            kind: MouseKind::ButtonDown,
+            button: Some(MouseButton::Right),
+            x: 0.25,
+            y: 0.5,
+            amount: 0.0,
+        }));
+        roundtrip(Message::Mouse(MouseEvent {
+            kind: MouseKind::Wheel,
+            button: None,
+            x: 0.0,
+            y: 0.0,
+            amount: -1.5,
+        }));
+        roundtrip(Message::Text("héllo 👋".into()));
+        roundtrip(Message::VideoPause(true));
+        roundtrip(Message::Clipboard("copied".into()));
+        roundtrip(Message::Screenshot);
+        roundtrip(Message::Displays(Displays {
+            names: vec!["1: 1920x1080".into(), "2: 2560x1440".into()],
+            current: 1,
+        }));
+        roundtrip(Message::SelectDisplay(1));
+        roundtrip(Message::CameraState(CaptureState {
+            on: true,
+            width: 1280,
+            height: 720,
+            rotation: 90,
+            ..Default::default()
+        }));
+        roundtrip(Message::MicAudio {
+            pts_us: 20_000,
+            pcm: vec![1, 2, 3, 4],
+        });
+        roundtrip(Message::PcAudioConfig(AudioConfig {
+            codec: "aac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            asc: vec![0x11, 0x90],
+        }));
+        roundtrip(Message::Privacy(true));
+        roundtrip(Message::WakeInfo(WakeInfo {
+            macs: vec!["00:1a:2b:3c:4d:5e".into()],
+            relay: "https://relay.example".into(),
+        }));
+        roundtrip(Message::PcAudio {
+            pts_us: 21_333,
+            data: vec![0x21, 0, 3],
+        });
+        roundtrip(Message::AppContext(AppContext {
+            exe: "powerpnt.exe".into(),
+            name: "PowerPoint".into(),
+            kind: "presentation".into(),
+            slideshow: true,
+        }));
+        roundtrip(Message::Ink(InkEvent {
+            kind: InkKind::Begin,
+            color: [239, 68, 68, 255],
+            width: 0.004,
+            x: 0.25,
+            y: 0.75,
+        }));
+        roundtrip(Message::Notice("saved".into()));
+        roundtrip(Message::FileOffer(FileOffer {
+            id: 7,
+            name: "photo.jpg".into(),
+            size: 123_456,
+        }));
+        roundtrip(Message::FileData {
+            id: 7,
+            data: vec![1, 2, 3],
+        });
+        roundtrip(Message::FileEnd {
+            id: 7,
+            complete: true,
+        });
+        roundtrip(Message::KeyCombo(KeyCombo {
+            action: ComboAction::Tap,
+            mods: mods::CTRL | mods::SHIFT,
+            key: ComboKey::Named(Key::Escape),
+        }));
+        roundtrip(Message::KeyCombo(KeyCombo {
+            action: ComboAction::Down,
+            mods: mods::WIN,
+            key: ComboKey::Char(b'D'),
+        }));
+        roundtrip(Message::Key(Key::Enter));
+        roundtrip(Message::Error("the PC declined pairing".into()));
         roundtrip(Message::PairNonce([2; 32]));
         roundtrip(Message::PairReveal([3; 32]));
         roundtrip(Message::PairConfirm(true));
+        roundtrip(Message::PairCommitPassword([4; 32]));
+        roundtrip(Message::PairConfirmPassword([5; 32]));
+        roundtrip(Message::AuthChallenge([6; 32]));
+        let mut big = Vec::new();
+        write_message(&mut big, &Message::Text("x".repeat(100))).unwrap();
+        assert!(read_message_max(&mut io::Cursor::new(&big), 50).is_err());
+        assert!(read_message_max(&mut io::Cursor::new(&big), 200).is_ok());
+        roundtrip(Message::AuthProof(vec![0x30, 1, 2]));
+        roundtrip(Message::PcLocked {
+            locked: true,
+            can_unlock: false,
+        });
+        roundtrip(Message::UnlockRequest);
+        roundtrip(Message::UnlockChallenge([9; 32]));
+        roundtrip(Message::UnlockProof(vec![0x30, 4]));
         roundtrip(Message::PairResult(PairResult {
             accepted: true,
             token: Some("cd".into()),
@@ -449,6 +1295,38 @@ mod tests {
     }
 
     #[test]
+    fn mouse_layout_is_pinned() {
+        // The Android app writes this layout by hand; keep them in sync.
+        let ev = MouseEvent {
+            kind: MouseKind::ButtonDown,
+            button: Some(MouseButton::Right),
+            x: 0.5,
+            y: 1.0,
+            amount: -1.0,
+        };
+        assert_eq!(
+            ev.encode(),
+            vec![2, 2, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0]
+        );
+    }
+
+    #[test]
+    fn ink_layout_is_pinned() {
+        // The Android app writes this layout by hand; keep them in sync.
+        let ev = InkEvent {
+            kind: InkKind::Point,
+            color: [1, 2, 3, 4],
+            width: 0.5,
+            x: 1.0,
+            y: -1.0,
+        };
+        assert_eq!(
+            ev.encode(),
+            vec![1, 1, 2, 3, 4, 0, 0, 0, 0x3f, 0, 0, 0, 0x3f, 0x80, 0, 0, 0xbf, 0x80, 0, 0]
+        );
+    }
+
+    #[test]
     fn unknown_type_is_skipped_not_fatal() {
         let mut buf = Vec::new();
         write_raw(&mut buf, 0x99, &[1, 2, 3]).unwrap();
@@ -466,5 +1344,38 @@ mod tests {
         let mut buf = vec![msg_type::VIDEO];
         buf.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(read_message(&mut io::Cursor::new(buf)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod media_key_tests {
+    use super::*;
+
+    #[test]
+    fn media_keys_round_trip() {
+        for k in 27..=32u8 {
+            let key = Key::from_u8(k).unwrap();
+            let (t, p) = Message::Key(key).type_and_payload().unwrap();
+            assert_eq!(Message::parse(t, &p).unwrap(), Message::Key(key));
+        }
+        assert!(Key::from_u8(33).is_none());
+    }
+
+    #[test]
+    fn a_malformed_message_can_be_skipped() {
+        let mut buf = Vec::new();
+        write_raw(&mut buf, msg_type::MIC_STATE, b"not json").unwrap();
+        write_message(&mut buf, &Message::Ping(7)).unwrap();
+        let mut r = io::Cursor::new(buf);
+        let e = read_message(&mut r).unwrap_err();
+        assert_eq!(Malformed::of(&e).unwrap().message_type, msg_type::MIC_STATE);
+        assert_eq!(read_message(&mut r).unwrap(), Some(Message::Ping(7)));
+    }
+
+    #[test]
+    fn screen_size_round_trips() {
+        let m = Message::ScreenSize(1220, 2712);
+        let (t, p) = m.type_and_payload().unwrap();
+        assert_eq!(Message::parse(t, &p).unwrap(), m);
     }
 }

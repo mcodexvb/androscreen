@@ -9,8 +9,32 @@ use anyhow::Result;
 use clap::Parser;
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    // The unlock service has no console: it logs next to its key list.
+    #[cfg(windows)]
+    if args.unlock_service {
+        let path =
+            androscreen_host::unlock::service::keys_path().with_file_name("unlock-service.log");
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            logger.target(env_logger::Target::Pipe(Box::new(f)));
+        }
+    }
+    logger.init();
+
+    #[cfg(windows)]
+    if args.unlock_service {
+        return androscreen_host::unlock::service::run();
+    }
+    #[cfg(windows)]
+    if let Some(size) = &args.unlock_helper {
+        return androscreen_host::unlock::helper::run(size);
+    }
 
     if args.list_displays {
         for (i, d) in list_displays()?.iter().enumerate() {

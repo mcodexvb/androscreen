@@ -15,12 +15,18 @@ pub mod settings;
 mod windows;
 
 #[cfg(windows)]
-pub use self::windows::{tidy, VirtualMonitor};
+pub use self::windows::{driver_installed, resize, tidy, VirtualMonitor};
 
 /// Takes an unused virtual monitor off the desktop (the driver attaches one
 /// by itself when it starts). Nothing to do on other platforms.
 #[cfg(not(windows))]
 pub fn tidy() {}
+
+/// Nothing to turn on other platforms.
+#[cfg(not(windows))]
+pub fn resize(_device: &str, _width: u32, _height: u32) -> anyhow::Result<()> {
+    Ok(())
+}
 
 /// Stub so the rest of the code compiles on other platforms.
 #[cfg(not(windows))]
