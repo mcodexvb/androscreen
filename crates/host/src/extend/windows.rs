@@ -189,13 +189,65 @@ fn registry_folder() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The driver's own file, which Windows copies in when the driver is
-/// installed (whichever installer was used).
+/// Signs that Windows has the driver, whichever installer was used and
+/// wherever it keeps its settings.
 fn driver_file_present() -> bool {
-    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(windir)
-        .join("System32\\drivers\\UMDF\\MttVDD.dll")
-        .exists()
+    let windir =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+    // The file the driver's INF copies in.
+    if windir.join("System32\\drivers\\UMDF\\MttVDD.dll").exists() {
+        return true;
+    }
+    // The driver package in the driver store (pnputil /add-driver).
+    let in_store = std::fs::read_dir(windir.join("System32\\DriverStore\\FileRepository"))
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("mttvdd.inf_")
+            })
+        })
+        .unwrap_or(false);
+    in_store || umdf_service_registered() || pipe_open()
+}
+
+/// The UMDF host registers the driver's service here when it is installed.
+fn umdf_service_registered() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let mut key = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\MttVDD"),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_ok();
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+    }
+    ok
+}
+
+/// The running driver's control pipe.
+fn pipe_open() -> bool {
+    std::fs::read_dir(r"\\.\pipe\")
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("MTTVirtualDisplayPipe")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Adds the phone's resolution to VDD's list if needed. Returns true if the
