@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  * The connection itself lives in [Session], so it survives leaving the app,
  * picture-in-picture and rotation. This screen only shows it.
  */
-class MainActivity : Activity(), Session.Ui {
+class MainActivity : Activity(), Session.Ui, Transfers.Ui {
     private lateinit var settings: Settings
     private val paired by lazy { PairedHosts(this) }
     private val handler = Handler(Looper.getMainLooper())
@@ -59,6 +59,11 @@ class MainActivity : Activity(), Session.Ui {
     private lateinit var banner: LinearLayout
     private lateinit var bannerText: TextView
     private lateinit var unlockBar: LinearLayout
+    private lateinit var transferBar: LinearLayout
+    private lateinit var transferTitle: TextView
+    private lateinit var transferDetail: TextView
+    private lateinit var transferProgress: android.widget.ProgressBar
+    private var readyLine: TextView? = null
     private lateinit var menu: QuickMenu
     private lateinit var drawLayer: DrawingLayer
     private lateinit var drawBar: LinearLayout
@@ -183,6 +188,8 @@ class MainActivity : Activity(), Session.Ui {
     override fun onStart() {
         super.onStart()
         Session.ui = this
+        Transfers.ui = this
+        started = true
         (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).addPrimaryClipChangedListener(clipListener)
         refresh()
     }
@@ -190,6 +197,9 @@ class MainActivity : Activity(), Session.Ui {
     override fun onStop() {
         (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).removePrimaryClipChangedListener(clipListener)
         if (Session.ui === this) Session.ui = null
+        if (Transfers.ui === this) Transfers.ui = null
+        started = false
+        Transfers.setListening(false)
         super.onStop()
     }
 
@@ -197,6 +207,22 @@ class MainActivity : Activity(), Session.Ui {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && Session.state == Session.State.STREAMING) root.post { Session.clipboardToPc() }
+    }
+
+    private var started = false
+
+    /** Files are moving, or the PC became ready to send some. */
+    override fun onTransfers() {
+        val p = Transfers.progress
+        transferBar.visibility = if (p != null && !inPip) View.VISIBLE else View.GONE
+        if (p != null) {
+            transferTitle.text = p.title
+            transferDetail.text = p.detail
+            transferProgress.isIndeterminate = p.fraction < 0
+            if (p.fraction >= 0) transferProgress.progress = (p.fraction * 1000).toInt()
+        }
+        readyLine?.text = Transfers.readyFor?.let { "Ready for files from $it" }
+            ?: "Files from the PC arrive while this screen is open and the PC is on the same network."
     }
 
     private fun pickFiles() {
@@ -218,12 +244,16 @@ class MainActivity : Activity(), Session.Ui {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != PICK_FILES || resultCode != RESULT_OK || data == null) return
-        val c = Session.client ?: return
         val uris = mutableListOf<android.net.Uri>()
         data.clipData?.let { clip -> for (i in 0 until clip.itemCount) uris += clip.getItemAt(i).uri }
         if (uris.isEmpty()) data.data?.let { uris += it }
-        for (u in uris) c.sendFile(u)
-        if (uris.isNotEmpty()) {
+        if (uris.isEmpty()) return
+        val c = Session.client
+        if (c == null || Session.state != Session.State.STREAMING || Session.fileEndpoint() != null) {
+            Transfers.send(this, uris)
+        } else {
+            // Over the internet there is only the screen connection.
+            for (u in uris) c.sendFile(u)
             Session.toast(if (uris.size == 1) "Sending 1 file to the PC (Downloads\\AndroScreen)"
                 else "Sending ${uris.size} files to the PC (Downloads\\AndroScreen)")
         }
@@ -302,6 +332,10 @@ class MainActivity : Activity(), Session.Ui {
         menu = QuickMenu(this, root, getSharedPreferences("androscreen", MODE_PRIVATE))
         menu.setSections(menuSections())
         buildPanel()
+        // Last, so it is on top of the connect screen too.
+        root.addView(transferBar, FrameLayout.LayoutParams(
+            px(400f).coerceAtMost(resources.displayMetrics.widthPixels - px(32f)), ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = px(24f) })
     }
 
     private fun buildBanner() {
@@ -337,6 +371,34 @@ class MainActivity : Activity(), Session.Ui {
             refresh()
             if (!keyboard.isShowing) keyboard.toggle()
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginStart = px(12f) })
+        // Files on their way, over the connect screen or the PC's picture.
+        transferBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.argb(235, 31, 41, 55), 14f)
+            setPadding(px(16f), px(10f), px(10f), px(10f))
+            visibility = View.GONE
+            elevation = 6 * dp
+        }
+        transferTitle = label("", 14f, Color.WHITE).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        transferDetail = label("", 12f)
+        transferProgress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        }
+        transferBar.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(transferTitle)
+            addView(transferProgress, spaced(top = 2f))
+            addView(transferDetail)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        transferBar.addView(button("Cancel") { Transfers.cancel() }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, px(40f)).apply { marginStart = px(12f) })
+
         root.addView(unlockBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(16f) })
@@ -884,10 +946,16 @@ class MainActivity : Activity(), Session.Ui {
 
     private fun refreshLastPc() {
         lastPcBox.removeAllViews()
+        readyLine = null
         val last = settings.lastPc ?: return
         lastPcBox.addView(label("Last used", 13f).apply { typeface = Typeface.DEFAULT_BOLD })
         lastPcBox.addView(button("Connect to ${last.name}", ACCENT) { connectLast(last) },
             spaced(top = 4f))
+        if (last.fingerprint?.let { paired.get(it) } != null) {
+            lastPcBox.addView(button("Send files to ${last.name}") { askForNotifications(); pickFiles() }, spaced(top = 4f))
+            readyLine = label("", 12f)
+            lastPcBox.addView(readyLine, spaced(top = 4f))
+        }
         val macs = last.fingerprint?.let { settings.wakeMacs(it) }.orEmpty()
         if (macs.isNotEmpty()) {
             lastPcBox.addView(button("Wake ${last.name}") {
@@ -947,6 +1015,9 @@ class MainActivity : Activity(), Session.Ui {
         }
         updateStats()
         updatePip()
+        // While the connect screen shows, the PC can send files here.
+        Transfers.setListening(started && s == Session.State.IDLE)
+        onTransfers()
     }
 
     override fun onStateChanged() {

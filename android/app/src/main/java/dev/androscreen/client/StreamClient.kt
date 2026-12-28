@@ -57,6 +57,8 @@ class StreamClient(
         fun onAppContext(context: AppTools.Context) {}
         /** A file finished sending (or failed, with [error]). */
         fun onFileSent(name: String, error: String?) {}
+        /** Files are waiting on the PC for a [FileLink]. */
+        fun onFileLinkWanted() {}
         /** The PC was locked or unlocked; [canUnlock] if it can be unlocked from here. */
         fun onPcLocked(locked: Boolean, canUnlock: Boolean) {}
     }
@@ -407,6 +409,7 @@ class StreamClient(
                         listener.onAppContext(AppTools.Context(o.optString("exe"), o.optString("name"),
                             o.optString("kind", "other"), o.optBoolean("slideshow")))
                     }
+                    Protocol.OPEN_FILE_LINK -> listener.onFileLinkWanted()
                     Protocol.FILE_OFFER -> incoming.offer(frame.payload)
                     Protocol.FILE_DATA -> incoming.data(frame.payload)
                     Protocol.FILE_END -> incoming.end(frame.payload)?.let { listener.onFileReceived(it) }

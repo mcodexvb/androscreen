@@ -12,7 +12,7 @@ use crate::{share, tls, Args};
 use androscreen_protocol::h264::split_parameter_sets;
 use androscreen_protocol::{
     pairing, read_message, read_message_max, write_message, Hello, Message, PairResult,
-    StreamConfig, VideoPacket, PROTOCOL_VERSION,
+    StreamConfig, VideoPacket, PROTOCOL_VERSION, PURPOSE_FILES,
 };
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -54,7 +54,8 @@ pub fn run(args: &Args, host: Host) -> Result<()> {
 const MAX_CONNECTIONS: usize = 16;
 /// Connections at once from one local address, so a stranger opening many
 /// connections can't crowd out the paired tablet.
-const MAX_PER_ADDRESS: usize = 3;
+/// Four: the screen, a file link, and one of each still closing.
+const MAX_PER_ADDRESS: usize = 4;
 /// Per internet address: two, so a reachability check that hasn't closed
 /// yet doesn't lock out the real connection right behind it.
 const MAX_PER_INTERNET_ADDRESS: usize = 2;
@@ -336,6 +337,9 @@ fn serve(
         send_error(&mut writer, &format!("{e:#}"));
         return Err(e);
     }
+    if hello.purpose.as_deref() == Some(PURPOSE_FILES) {
+        return serve_files(&hello, &mut reader, writer, &sock, &guard, host, ctl, local);
+    }
     guard.set_timeout(Some(PAIRING_TIMEOUT));
     let password = args.pair_password.as_deref().filter(|p| !p.is_empty());
     let device = authorize(&hello, &mut reader, &mut writer, host, ctl, password, local)?;
@@ -446,12 +450,22 @@ fn serve(
         let closed = closed.clone();
         let clipboard = clipboard.clone();
         let perms = ctl.perms.clone();
+        let download_dir = ctl.download_dir.clone();
         let unlock_sink = unlock_sink.clone();
         std::thread::spawn(move || {
-            read_loop(reader, tx, touches, clipboard, perms, unlock_sink);
+            read_loop(
+                reader,
+                tx,
+                touches,
+                clipboard,
+                perms,
+                unlock_sink,
+                download_dir,
+            );
             closed.store(true, Ordering::SeqCst);
         })
     };
+    *ctl.streaming_device.lock().unwrap() = device.clone();
     ctl.streaming.store(true, Ordering::SeqCst);
     // So the tablet can wake this PC later (Wake-on-LAN).
     // And where the relay is, for when it can't reach this PC otherwise.
@@ -496,6 +510,9 @@ fn serve(
         notices,
         clipboard,
         files: share::FileSender::default(),
+        // Through a tunnel there is only this one connection.
+        file_link: hello.file_link && local,
+        link_asked: None,
         device_key,
         unlock_sink,
         monitor: virtual_monitor
@@ -516,7 +533,10 @@ fn serve(
         &mut extras,
     );
     ctl.streaming.store(false, Ordering::SeqCst);
-    ctl.outbox.lock().unwrap().clear();
+    extras.files.abandon(&ctl.transfers);
+    for (transfer, _) in ctl.outbox.lock().unwrap().drain(..) {
+        ctl.transfers.failed(transfer, "The connection ended.");
+    }
     // Tell the phone why the session ends, so it can say so instead of a
     // bare "disconnected".
     let reason = match &result {
@@ -536,6 +556,53 @@ fn serve(
     drop(source);
     drop(virtual_monitor);
     result
+}
+
+/// A connection that carries only files (see filelink.rs). It runs next to
+/// the screen session and doesn't wait for it.
+#[allow(clippy::too_many_arguments)]
+fn serve_files(
+    hello: &Hello,
+    reader: &mut BufReader<tls::TlsReader>,
+    mut writer: BufWriter<tls::TlsWriter>,
+    sock: &TcpStream,
+    guard: &tls::Guard,
+    host: &Host,
+    ctl: &Control,
+    local: bool,
+) -> Result<()> {
+    // Only for paired phones: never let this path start a pairing.
+    let token = hello.token.as_deref().unwrap_or_default();
+    if hello.pair || host.paired.find(token).is_none() {
+        send_error(
+            &mut writer,
+            "This PC doesn't know this device. Connect to it once to pair, then send files.",
+        );
+        // Not an error for the PC's window: nothing was going on there.
+        log::warn!("refused a file link from an unpaired device");
+        return Ok(());
+    }
+    let result = authorize(hello, reader, &mut writer, host, ctl, None, local).and_then(|device| {
+        let writer = writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("{}", e.error()))?;
+        crate::filelink::serve(
+            reader,
+            writer,
+            sock,
+            guard,
+            ctl,
+            &device,
+            token,
+            &host.identity.name,
+        )
+    });
+    // A phone that walks out of range is no news for the PC's window
+    // either; files that didn't make it say so in the transfer list.
+    if let Err(e) = result {
+        log::info!("file link ended: {e:#}");
+    }
+    Ok(())
 }
 
 /// How long each side has to answer during pairing.
@@ -801,6 +868,10 @@ struct Extras {
     notices: mpsc::Sender<Incoming>,
     clipboard: share::SharedClipboard,
     files: share::FileSender,
+    /// The phone can open a file link when asked.
+    file_link: bool,
+    /// When it was last asked.
+    link_asked: Option<Instant>,
     #[cfg_attr(not(windows), allow(dead_code))]
     device_key: Option<String>,
     unlock_sink: UnlockSink,
@@ -816,8 +887,9 @@ fn read_loop(
     clipboard: share::SharedClipboard,
     perms: Arc<crate::service::Permissions>,
     unlock_sink: UnlockSink,
+    download_dir: std::path::PathBuf,
 ) {
-    let mut files = share::FileReceiver::new(share::download_dir());
+    let mut files = share::FileReceiver::new(download_dir);
     // Started on first use; the tablet only sends camera or microphone data
     // after its user turned them on there.
     let mut media: Option<crate::media::Media> = None;
@@ -1091,6 +1163,52 @@ fn read_loop(
             return;
         }
     }
+}
+
+/// How long the phone gets to open a file link before files go through the
+/// screen connection after all.
+const LINK_WAIT: Duration = Duration::from_secs(8);
+
+/// Hands files from the PC app to the phone's file link, asking for one if
+/// there is none yet.
+fn send_outbox<W: Write>(writer: &mut W, ctl: &Control, extras: &mut Extras) -> Result<()> {
+    let mut outbox = ctl.outbox.lock().unwrap();
+    if outbox.is_empty() {
+        return Ok(());
+    }
+    if extras.file_link {
+        let name = ctl.streaming_device.lock().unwrap().clone();
+        let links = ctl.links.lock().unwrap();
+        if let Some(link) = links.iter().rev().find(|l| l.device == name) {
+            extras.link_asked = None;
+            for (transfer, path) in outbox.drain(..) {
+                if !link.send(transfer, path) {
+                    ctl.transfers.failed(transfer, "The connection ended.");
+                }
+            }
+            return Ok(());
+        }
+        drop(links);
+        match extras.link_asked {
+            None => {
+                extras.link_asked = Some(Instant::now());
+                write_message(writer, &Message::OpenFileLink)?;
+                writer.flush()?;
+                return Ok(());
+            }
+            Some(at) if at.elapsed() < LINK_WAIT => return Ok(()),
+            Some(_) => {
+                log::info!("the tablet opened no file link; sending through the screen connection");
+                extras.link_asked = None;
+            }
+        }
+    }
+    for (transfer, path) in outbox.drain(..) {
+        if let Err(e) = extras.files.add(transfer, &path) {
+            ctl.transfers.failed(transfer, &format!("{e:#}"));
+        }
+    }
+    Ok(())
 }
 
 /// Sends one H.264 access unit to the tablet; returns the picture's size.
@@ -1652,13 +1770,10 @@ fn stream_loop<W: Write>(
             }
         }
         // Files from the PC app, a few chunks per frame so video keeps flowing.
-        for path in std::mem::take(&mut *ctl.outbox.lock().unwrap()) {
-            if let Err(e) = extras.files.add(&path) {
-                write_message(writer, &Message::Notice(format!("{e:#}")))?;
-            }
-        }
+        // Better: over the phone's own file link, if it can open one.
+        send_outbox(writer, ctl, extras)?;
         if !extras.files.is_empty() {
-            for m in extras.files.next(FILE_BUDGET) {
+            for m in extras.files.next(FILE_BUDGET, &ctl.transfers) {
                 write_message(writer, &m)?;
             }
             writer.flush()?;
@@ -1708,7 +1823,6 @@ mod tests {
     use crate::approve::Approver;
     use crate::service::Observer;
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     struct Yes;
     impl Approver for Yes {
@@ -1736,19 +1850,10 @@ mod tests {
             paired: Arc::new(PairedDevices::load(&dir).unwrap()),
             approver: Arc::new(Yes),
         };
-        let ctl = Control {
-            perms: Arc::new(crate::service::Permissions::from_args(
-                &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
-            )),
-            stop: Arc::new(AtomicBool::new(false)),
-            active: Mutex::new(None),
-            observer: Arc::new(Quiet),
-            outbox: Mutex::new(Vec::new()),
-            streaming: AtomicBool::new(false),
-            pairing: Mutex::new(()),
-            tunnels: Mutex::new(HashMap::new()),
-            upnp_mapped: AtomicBool::new(false),
-        };
+        let ctl = Control::new(
+            &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
+            Arc::new(Quiet),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let phone_password = phone_password.to_string();
@@ -1783,6 +1888,8 @@ mod tests {
             max_bitrate_kbps: None,
             max_fps: None,
             device_key: None,
+            purpose: None,
+            file_link: false,
         };
         let r = authorize(
             &hello,
@@ -1886,19 +1993,10 @@ mod tests {
             approver: Arc::new(Yes),
         };
         let token = host.paired.add("Tab", Some(&spki)).unwrap();
-        let ctl = Control {
-            perms: Arc::new(crate::service::Permissions::from_args(
-                &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
-            )),
-            stop: Arc::new(AtomicBool::new(false)),
-            active: Mutex::new(None),
-            observer: Arc::new(Quiet),
-            outbox: Mutex::new(Vec::new()),
-            streaming: AtomicBool::new(false),
-            pairing: Mutex::new(()),
-            tunnels: Mutex::new(HashMap::new()),
-            upnp_mapped: AtomicBool::new(false),
-        };
+        let ctl = Control::new(
+            &<crate::Args as clap::Parser>::parse_from(["androscreen"]),
+            Arc::new(Quiet),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let signer = if sign_with_other_key { other } else { real };
@@ -1926,6 +2024,8 @@ mod tests {
             max_bitrate_kbps: None,
             max_fps: None,
             device_key: None,
+            purpose: None,
+            file_link: false,
         };
         let r = authorize(&hello, &mut reader, &mut sock, &host, &ctl, None, true);
         drop(sock);

@@ -38,6 +38,11 @@ object Networks {
         false
     }
 
+    /** Like [isLocalAddress], for the main thread: false for host names, which would need a lookup. */
+    fun isLocalAddressLiteral(host: String): Boolean =
+        host.isNotEmpty() && host.all { it.isDigit() || it == '.' || it == ':' || it in 'a'..'f' || it in 'A'..'F' } &&
+            (host.contains(':') || host.count { it == '.' } == 3) && isLocalAddress(host)
+
     /** The local network whose subnet contains [host], or null to use the default route. */
     fun bindTo(context: Context, host: String): Network? = try {
         val addr = InetAddress.getByName(host)

@@ -2,10 +2,12 @@
 //! for the desktop app (the command-line tool uses it too).
 
 use crate::server::{self, Host};
+use crate::transfers::Transfers;
 use crate::{discovery, Args};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -47,6 +49,9 @@ pub enum Event {
         upnp: bool,
         note: String,
     },
+    /// The list of file transfers ([`Service::transfers`]) or of phones
+    /// ready for files ([`Service::file_targets`]) changed.
+    Transfers,
     /// The host stopped listening.
     Stopped,
 }
@@ -106,10 +111,18 @@ pub(crate) struct Control {
     /// The connection being served, so `stop` can cut it off.
     pub active: Mutex<Option<TcpStream>>,
     pub observer: Arc<dyn Observer>,
-    /// Files the PC app asked to send to the connected phone.
-    pub outbox: Mutex<Vec<std::path::PathBuf>>,
+    /// Files for the phone that shows the screen, until its file link is
+    /// open: their id in `transfers`, and the file.
+    pub outbox: Mutex<Vec<(u64, PathBuf)>>,
     /// A phone is streaming, so files can be sent.
     pub streaming: AtomicBool,
+    /// The streaming phone's name.
+    pub streaming_device: Mutex<String>,
+    /// Open file links, oldest first.
+    pub links: Mutex<Vec<crate::filelink::Link>>,
+    pub transfers: Arc<Transfers>,
+    /// Where files from the phone are saved.
+    pub download_dir: PathBuf,
     /// Held while a new phone pairs; there is only one pairing at a time.
     pub pairing: Mutex<()>,
     /// Connections from punched tunnels: our local end -> the tablet's
@@ -121,6 +134,28 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub fn new(args: &Args, observer: Arc<dyn Observer>) -> Self {
+        let changed = observer.clone();
+        Self {
+            perms: Arc::new(Permissions::from_args(args)),
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new(None),
+            observer,
+            outbox: Mutex::new(Vec::new()),
+            streaming: AtomicBool::new(false),
+            streaming_device: Mutex::new(String::new()),
+            links: Mutex::new(Vec::new()),
+            transfers: Arc::new(Transfers::new(move || changed.event(Event::Transfers))),
+            download_dir: args
+                .download_dir
+                .clone()
+                .unwrap_or_else(crate::share::download_dir),
+            pairing: Mutex::new(()),
+            tunnels: Mutex::new(std::collections::HashMap::new()),
+            upnp_mapped: AtomicBool::new(false),
+        }
+    }
+
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
@@ -128,6 +163,13 @@ impl Control {
     pub fn emit(&self, event: Event) {
         self.observer.event(event);
     }
+}
+
+/// A phone that can take files.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FileTarget {
+    pub id: u64,
+    pub name: String,
 }
 
 /// A running host. Dropping it stops the host.
@@ -167,17 +209,7 @@ impl Service {
         if args.extend && !args.keep_display {
             crate::extend::tidy();
         }
-        let control = Arc::new(Control {
-            perms: Arc::new(Permissions::from_args(&args)),
-            stop: Arc::new(AtomicBool::new(false)),
-            active: Mutex::new(None),
-            observer,
-            outbox: Mutex::new(Vec::new()),
-            streaming: AtomicBool::new(false),
-            pairing: Mutex::new(()),
-            tunnels: Mutex::new(std::collections::HashMap::new()),
-            upnp_mapped: AtomicBool::new(false),
-        });
+        let control = Arc::new(Control::new(&args, observer));
         let discovery = if !args.no_discovery && !args.bind.is_loopback() {
             discovery::spawn(
                 host.identity.name.clone(),
@@ -272,13 +304,87 @@ impl Service {
         );
     }
 
-    /// Queues files for the connected phone. Fails if no phone is connected.
-    pub fn send_files(&self, paths: Vec<std::path::PathBuf>) -> Result<()> {
-        if !self.control.streaming.load(Ordering::SeqCst) {
-            anyhow::bail!("No phone is connected.");
+    /// Phones that can take files right now, the one showing the screen first.
+    pub fn file_targets(&self) -> Vec<FileTarget> {
+        let screen = self
+            .control
+            .streaming
+            .load(Ordering::SeqCst)
+            .then(|| self.control.streaming_device.lock().unwrap().clone());
+        let links = self.control.links.lock().unwrap();
+        let mut out: Vec<FileTarget> = links
+            .iter()
+            .rev()
+            .map(|l| FileTarget {
+                id: l.id,
+                name: l.device.clone(),
+            })
+            .collect();
+        if let Some(name) = screen {
+            match out.iter().position(|t| t.name == name) {
+                Some(at) => {
+                    let t = out.remove(at);
+                    out.insert(0, t);
+                }
+                None => out.insert(0, FileTarget { id: 0, name }),
+            }
         }
-        self.control.outbox.lock().unwrap().extend(paths);
-        Ok(())
+        out
+    }
+
+    /// Queues files for `target` (see [`Service::file_targets`]), or for the
+    /// first phone that is ready. Returns the phone's name.
+    pub fn send_files(&self, paths: Vec<PathBuf>, target: Option<u64>) -> Result<String> {
+        let targets = self.file_targets();
+        let to = match target {
+            // Gone (or it reconnected with another id): don't guess, the
+            // files may not be meant for the other phone.
+            Some(id) => targets
+                .into_iter()
+                .find(|t| t.id == id)
+                .context("That tablet isn't connected any more. Choose where to send again.")?,
+            None => targets.into_iter().next().context(
+                "No tablet is ready. Open AndroScreen on the tablet, on the same Wi-Fi or hotspot, and try again.",
+            )?,
+        };
+        let mut files = Vec::new();
+        for p in paths {
+            let meta = std::fs::metadata(&p).with_context(|| format!("opening {}", p.display()))?;
+            if !meta.is_file() {
+                anyhow::bail!(
+                    "{} is a folder. Zip it first, or select the files inside.",
+                    p.display()
+                );
+            }
+            files.push((p, meta.len()));
+        }
+        let transfers = &self.control.transfers;
+        for (path, size) in files {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let id = transfers.add(&to.name, &name, false, size);
+            if to.id == 0 {
+                self.control.outbox.lock().unwrap().push((id, path));
+                continue;
+            }
+            let links = self.control.links.lock().unwrap();
+            let sent = links
+                .iter()
+                .find(|l| l.id == to.id)
+                .is_some_and(|l| l.send(id, path));
+            drop(links);
+            if !sent {
+                transfers.failed(id, "The connection ended.");
+            }
+        }
+        Ok(to.name)
+    }
+
+    /// File transfers of this run, oldest first; also cancels them.
+    pub fn transfers(&self) -> Arc<Transfers> {
+        self.control.transfers.clone()
     }
 
     /// Ends the current session (if any) and stops listening.
@@ -301,6 +407,9 @@ impl Service {
         self.tunnel.take();
         if let Some(s) = self.control.active.lock().unwrap().as_ref() {
             let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        for l in self.control.links.lock().unwrap().iter() {
+            l.close();
         }
         // Wake the blocking accept().
         let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_secs(1));
@@ -329,6 +438,10 @@ mod tests {
     use super::*;
     use crate::approve::Approver;
     use crate::identity::{Identity, PairedDevices};
+    use crate::transfers::State;
+    use androscreen_protocol::{
+        read_message, write_message, FileOffer, FileStatus, Hello, Message, PROTOCOL_VERSION,
+    };
     use clap::Parser;
     use std::sync::mpsc;
 
@@ -480,9 +593,345 @@ mod tests {
         }
     }
 
+    type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+    /// A running host with one paired phone, and a way to connect as it.
+    struct Rig {
+        svc: Service,
+        dir: PathBuf,
+        port: u16,
+        token: String,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("androscreen-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let identity = Identity::load_or_create(&dir).unwrap();
+            let paired = PairedDevices::load(&dir).unwrap();
+            let token = paired.add("Tab", None).unwrap();
+            let host = Host {
+                tls: crate::tls::server_config(&identity).unwrap(),
+                identity,
+                paired: Arc::new(paired),
+                approver: Arc::new(Never),
+            };
+            let mut args = Args::parse_from([
+                "androscreen",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--source",
+                "test-pattern",
+            ]);
+            args.download_dir = Some(dir.join("in"));
+            let (tx, rx) = mpsc::channel();
+            let svc = Service::start(args, host, Arc::new(Collect(Mutex::new(tx)))).unwrap();
+            let port = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Listening { port, .. } => port,
+                other => panic!("unexpected {other:?}"),
+            };
+            Self {
+                svc,
+                dir,
+                port,
+                token,
+            }
+        }
+
+        fn link(&self, token: &str) -> Tls {
+            self.connect(token, Some(androscreen_protocol::PURPOSE_FILES))
+        }
+
+        fn connect(&self, token: &str, purpose: Option<&str>) -> Tls {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+                .with_no_client_auth();
+            let sock = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let conn =
+                rustls::ClientConnection::new(Arc::new(config), "androscreen".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            let hello = Hello {
+                protocol_version: PROTOCOL_VERSION,
+                device_name: "Tab".into(),
+                screen_width: 320,
+                screen_height: 240,
+                density_dpi: 160,
+                token: Some(token.into()),
+                pair: false,
+                max_bitrate_kbps: None,
+                max_fps: None,
+                device_key: None,
+                purpose: purpose.map(Into::into),
+                file_link: true,
+            };
+            write_message(&mut tls, &Message::Hello(hello)).unwrap();
+            std::io::Write::flush(&mut tls).unwrap();
+            tls
+        }
+
+        fn ready_link(&self) -> Tls {
+            let mut tls = self.link(&self.token);
+            assert!(matches!(
+                read_message(&mut tls).unwrap(),
+                Some(Message::FilesReady(_))
+            ));
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while self.svc.file_targets().is_empty() {
+                assert!(std::time::Instant::now() < until, "never became a target");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tls
+        }
+
+        /// Waits until transfer number `n` (from 0) is over.
+        fn outcome(&self, n: usize) -> crate::transfers::Transfer {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(t) = self.svc.transfers().list().get(n) {
+                    if t.state.finished() {
+                        return t.clone();
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "transfer {n} never ended"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn end(self) {
+            self.svc.stop();
+            std::fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
+
+    fn offer(tls: &mut Tls, id: u32, name: &str, size: u64) {
+        let o = FileOffer {
+            id,
+            name: name.into(),
+            size,
+        };
+        write_message(tls, &Message::FileOffer(o)).unwrap();
+    }
+
+    fn ack(tls: &mut Tls) -> (u32, FileStatus, String) {
+        match read_message(tls).unwrap() {
+            Some(Message::FileAck { id, status, reason }) => (id, status, reason),
+            other => panic!("expected an answer about a file, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn files_go_both_ways_over_a_link_without_a_screen() {
+        let rig = Rig::new("link");
+        let mut tls = rig.ready_link();
+        let data: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 % 251) as u8).collect();
+
+        // Tablet to PC; an empty file too, and a name that tries to escape.
+        offer(&mut tls, 1, "../../photo.jpg", data.len() as u64);
+        for c in data.chunks(androscreen_protocol::FILE_LINK_CHUNK) {
+            let m = Message::FileData {
+                id: 1,
+                data: c.to_vec(),
+            };
+            write_message(&mut tls, &m).unwrap();
+        }
+        let end = |id| Message::FileEnd { id, complete: true };
+        write_message(&mut tls, &end(1)).unwrap();
+        offer(&mut tls, 2, "empty.txt", 0);
+        write_message(&mut tls, &end(2)).unwrap();
+        assert_eq!(ack(&mut tls), (1, FileStatus::Saved, String::new()));
+        assert_eq!(ack(&mut tls), (2, FileStatus::Saved, String::new()));
+        let saved = rig.dir.join("in").join("photo.jpg");
+        assert_eq!(std::fs::read(&saved).unwrap(), data);
+        assert_eq!(rig.outcome(0).path, Some(saved));
+        assert_eq!(rig.outcome(1).size, 0);
+
+        // PC to tablet, done only once the tablet has it.
+        let src = rig.dir.join("report.pdf");
+        std::fs::write(&src, &data).unwrap();
+        assert_eq!(rig.svc.send_files(vec![src], None).unwrap(), "Tab");
+        let mut got = Vec::new();
+        let id = loop {
+            match read_message(&mut tls).unwrap().unwrap() {
+                Message::FileOffer(o) => {
+                    assert_eq!((o.name.as_str(), o.size), ("report.pdf", 3_000_001))
+                }
+                Message::FileData { data, .. } => got.extend(data),
+                Message::FileEnd { id, complete } => {
+                    assert!(complete);
+                    break id;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert!(got == data);
+        assert_eq!(rig.svc.transfers().list()[2].state, State::Active);
+        let m = Message::FileAck {
+            id,
+            status: FileStatus::Saved,
+            reason: String::new(),
+        };
+        write_message(&mut tls, &m).unwrap();
+        assert_eq!(rig.outcome(2).state, State::Done);
+        rig.end();
+    }
+
+    /// While the screen is shown, the PC asks the tablet for a file link and
+    /// the files go over that, not over the screen connection.
+    #[test]
+    fn a_streaming_tablet_is_asked_for_a_link() {
+        let rig = Rig::new("ask");
+        let mut screen = rig.connect(&rig.token, None);
+        let mut next = |what: &str, f: &dyn Fn(&Message) -> bool| loop {
+            let m = read_message(&mut screen).unwrap().expect(what);
+            assert!(!matches!(m, Message::FileOffer(_)), "sent over the screen");
+            if f(&m) {
+                break;
+            }
+        };
+        next("picture", &|m| matches!(m, Message::Video(_)));
+        assert_eq!(rig.svc.file_targets()[0].id, 0);
+        let src = rig.dir.join("a.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        rig.svc.send_files(vec![src], None).unwrap();
+        next("request", &|m| matches!(m, Message::OpenFileLink));
+        let mut link = rig.ready_link();
+        match read_message(&mut link).unwrap() {
+            Some(Message::FileOffer(o)) => assert_eq!(o.name, "a.txt"),
+            other => panic!("expected the file, got {other:?}"),
+        }
+        assert_eq!(rig.svc.file_targets().len(), 1, "one tablet, listed once");
+        rig.end();
+    }
+
+    #[test]
+    fn a_dropped_or_cancelled_file_leaves_nothing_behind() {
+        let rig = Rig::new("drop");
+        let mut tls = rig.ready_link();
+        let half = Message::FileData {
+            id: 1,
+            data: vec![1; 50],
+        };
+        // Cancelled on the PC: the tablet hears about it.
+        offer(&mut tls, 1, "a.bin", 100);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while rig.svc.transfers().list().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rig.svc.transfers().cancel_all();
+        write_message(&mut tls, &half).unwrap();
+        assert_eq!(ack(&mut tls).1, FileStatus::Cancelled);
+        // Files switched off on the PC.
+        rig.svc.set_permissions(true, true, false, true);
+        offer(&mut tls, 1, "b.bin", 100);
+        assert_eq!(ack(&mut tls).1, FileStatus::Failed);
+        rig.svc.set_permissions(true, true, true, true);
+        // The connection drops halfway.
+        offer(&mut tls, 1, "c.bin", 100);
+        write_message(&mut tls, &half).unwrap();
+        std::io::Write::flush(&mut tls).unwrap();
+        drop(tls);
+        assert_eq!(rig.outcome(1).state, State::Failed);
+        let left = std::fs::read_dir(rig.dir.join("in")).unwrap().count();
+        assert_eq!(left, 0, "no half files");
+        rig.end();
+    }
+
+    #[test]
+    fn strangers_get_no_file_link() {
+        let rig = Rig::new("stranger");
+        let mut tls = rig.link("not-a-token");
+        match read_message(&mut tls).unwrap() {
+            Some(Message::Error(e)) => assert!(e.contains("doesn't know this device"), "{e}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(rig.svc.file_targets().is_empty());
+        let e = rig.svc.send_files(vec![], None).unwrap_err();
+        assert!(e.to_string().contains("No tablet is ready"));
+        rig.end();
+    }
+
+    /// Both directions at full speed at once must not block each other.
+    /// Also prints the speed: `cargo test --release both_ways -- --nocapture`.
+    #[test]
+    fn both_ways_at_once_does_not_stall() {
+        const MB: usize = if cfg!(debug_assertions) { 24 } else { 1024 };
+        let rig = Rig::new("both");
+        let mut tls = rig.ready_link();
+        let src = rig.dir.join("big.bin");
+        std::fs::write(&src, vec![7u8; MB << 20]).unwrap();
+        let chunk = Message::FileData {
+            id: 1,
+            data: vec![9; androscreen_protocol::FILE_LINK_CHUNK],
+        };
+        let per_mb = (1 << 20) / androscreen_protocol::FILE_LINK_CHUNK;
+
+        let t = std::time::Instant::now();
+        offer(&mut tls, 1, "up.bin", (MB << 20) as u64);
+        for _ in 0..MB * per_mb {
+            write_message(&mut tls, &chunk).unwrap();
+        }
+        let end = Message::FileEnd {
+            id: 1,
+            complete: true,
+        };
+        write_message(&mut tls, &end).unwrap();
+        assert_eq!(ack(&mut tls).1, FileStatus::Saved);
+        println!(
+            "to the PC: {:.0} MB/s",
+            MB as f64 / t.elapsed().as_secs_f64()
+        );
+
+        let t = std::time::Instant::now();
+        rig.svc.send_files(vec![src.clone()], None).unwrap();
+        while !matches!(
+            read_message(&mut tls).unwrap(),
+            Some(Message::FileEnd { complete: true, .. })
+        ) {}
+        println!(
+            "from the PC: {:.0} MB/s",
+            MB as f64 / t.elapsed().as_secs_f64()
+        );
+
+        // This client is one thread, so it alternates: write some, read some.
+        rig.svc.send_files(vec![src], None).unwrap();
+        offer(&mut tls, 1, "up.bin", (MB << 20) as u64);
+        let (mut sent, mut got_end, mut acked) = (0, false, false);
+        while sent < MB * per_mb || !got_end || !acked {
+            if sent < MB * per_mb {
+                write_message(&mut tls, &chunk).unwrap();
+                sent += 1;
+                if sent == MB * per_mb {
+                    write_message(&mut tls, &end).unwrap();
+                }
+            }
+            if !(got_end && !(sent == MB * per_mb)) && !(got_end && acked) {
+                match read_message(&mut tls).unwrap().unwrap() {
+                    Message::FileEnd { complete, .. } => got_end = complete,
+                    Message::FileAck { status, .. } => acked = status == FileStatus::Saved,
+                    _ => {}
+                }
+            }
+        }
+        rig.end();
+    }
+
     #[test]
     fn a_stalled_stranger_does_not_block_others() {
-        use androscreen_protocol::{read_message, write_message, Hello, Message, PROTOCOL_VERSION};
         let mut raw = [0u8; 8];
         getrandom::fill(&mut raw).unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -542,6 +991,8 @@ mod tests {
             max_bitrate_kbps: None,
             max_fps: None,
             device_key: None,
+            purpose: None,
+            file_link: false,
         };
         write_message(&mut tls, &Message::Hello(hello)).unwrap();
         std::io::Write::flush(&mut tls).unwrap();

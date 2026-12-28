@@ -65,6 +65,19 @@ object Session {
 
     fun init(context: Context) {
         if (!::app.isInitialized) app = context.applicationContext
+        Transfers.init(context)
+    }
+
+    /** Where a [FileLink] to the PC on screen can connect. */
+    class FileEndpoint(val host: String, val port: Int, val fingerprint: String)
+
+    /** Null without a screen session, or when it runs through a tunnel (which carries one connection only). */
+    fun fileEndpoint(): FileEndpoint? {
+        val t = target ?: return null
+        val c = client ?: return null
+        val fp = c.peerFingerprint ?: return null
+        if (state != State.STREAMING || t.tunnel || !Networks.isLocalAddressLiteral(c.address)) return null
+        return FileEndpoint(c.address, c.portNumber, fp)
     }
 
     val hostName: String get() = client?.hostName ?: target?.first ?: ""
@@ -303,6 +316,7 @@ object Session {
     private fun setState(s: State) {
         state = s
         ui?.onStateChanged()
+        Transfers.sessionChanged()
         ConnectionService.update(app)
     }
 
@@ -385,6 +399,10 @@ object Session {
                     ui?.onAppContext(previous, context)
                 }
             }
+        }
+
+        override fun onFileLinkWanted() {
+            main.post { if (current()) Transfers.openForSession() }
         }
 
         override fun onFileReceived(name: String) {

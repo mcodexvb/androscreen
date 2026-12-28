@@ -1,5 +1,6 @@
 //! Sharing between the PC and the phone: clipboard, files and screenshots.
 
+use crate::transfers::Transfers;
 use androscreen_protocol::{FileOffer, Message, FILE_CHUNK};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
@@ -124,6 +125,12 @@ impl FileReceiver {
             .create_new(true)
             .open(&path)
             .with_context(|| format!("creating {}", path.display()))?;
+        // Reserve the space now, so a full disk shows before the transfer.
+        if let Err(e) = file.set_len(o.size) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e).context("not enough room for the file");
+        }
         mark_from_internet(&path);
         log::info!("receiving \"{name}\" ({} bytes)", o.size);
         self.files.insert(
@@ -155,11 +162,18 @@ impl FileReceiver {
 
     /// Returns a message for the user once a file is complete.
     pub fn end(&mut self, id: u32, complete: bool) -> Option<String> {
+        self.finish(id, complete)
+            .map(|p| format!("Saved {} on the PC", p.display()))
+    }
+
+    /// Ends a file and returns where it was saved. One that is cancelled or
+    /// not complete is deleted.
+    pub fn finish(&mut self, id: u32, complete: bool) -> Option<PathBuf> {
         let f = self.files.remove(&id)?;
         drop(f.file);
         if complete && f.received == f.size {
             log::info!("saved {}", f.path.display());
-            Some(format!("Saved {} on the PC", f.path.display()))
+            Some(f.path)
         } else {
             let _ = std::fs::remove_file(&f.path);
             log::info!("\"{}\" was cancelled", f.name);
@@ -180,6 +194,8 @@ impl Drop for FileReceiver {
 
 struct Outgoing {
     id: u32,
+    /// Its entry in the transfer list.
+    transfer: u64,
     file: File,
     announced: bool,
     name: String,
@@ -212,7 +228,7 @@ pub struct FileSender {
 }
 
 impl FileSender {
-    pub fn add(&mut self, path: &Path) -> Result<()> {
+    pub fn add(&mut self, transfer: u64, path: &Path) -> Result<()> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -221,6 +237,7 @@ impl FileSender {
         self.next_id = self.next_id.wrapping_add(1);
         self.queue.push_back(Outgoing {
             id: self.next_id,
+            transfer,
             file,
             announced: false,
             name: path
@@ -236,14 +253,26 @@ impl FileSender {
         self.queue.is_empty()
     }
 
+    /// The connection ended: nothing more goes out.
+    pub fn abandon(&mut self, transfers: &Transfers) {
+        for f in self.queue.drain(..) {
+            transfers.failed(f.transfer, "The connection ended.");
+        }
+    }
+
     /// The next messages to send, up to about `budget` bytes of file data.
-    pub fn next(&mut self, budget: usize) -> Vec<Message> {
+    pub fn next(&mut self, budget: usize, transfers: &Transfers) -> Vec<Message> {
         let mut out = Vec::new();
         let mut left = budget;
         while left > 0 {
             let Some(f) = self.queue.front_mut() else {
                 break;
             };
+            if !f.announced && !transfers.start(f.transfer) {
+                // Cancelled while it waited.
+                self.queue.pop_front();
+                continue;
+            }
             if !f.announced {
                 f.announced = true;
                 log::info!("sending \"{}\" ({} bytes) to the phone", f.name, f.size);
@@ -260,6 +289,7 @@ impl FileSender {
                         id: f.id,
                         complete: true,
                     });
+                    transfers.done(f.transfer, None);
                     self.queue.pop_front();
                 }
                 Ok(n) => {
@@ -269,9 +299,17 @@ impl FileSender {
                         id: f.id,
                         data: buf,
                     });
+                    if !transfers.progress(f.transfer, n as u64) {
+                        out.push(Message::FileEnd {
+                            id: f.id,
+                            complete: false,
+                        });
+                        self.queue.pop_front();
+                    }
                 }
                 Err(e) => {
                     log::warn!("reading \"{}\": {e}", f.name);
+                    transfers.failed(f.transfer, &format!("Could not read the file: {e}"));
                     out.push(Message::FileEnd {
                         id: f.id,
                         complete: false,
@@ -426,11 +464,13 @@ mod tests {
         std::fs::write(&src, &content).unwrap();
 
         let mut tx = FileSender::default();
-        tx.add(&src).unwrap();
+        let list = Transfers::new(|| {});
+        tx.add(list.add("Tab", "data.bin", false, 300_000), &src)
+            .unwrap();
         let mut rx = FileReceiver::new(dir.join("dst"));
         let mut saved = None;
         while !tx.is_empty() {
-            for m in tx.next(100_000) {
+            for m in tx.next(100_000, &list) {
                 match m {
                     Message::FileOffer(o) => rx.offer(o).unwrap(),
                     Message::FileData { id, data } => rx.data(id, &data).unwrap(),
@@ -440,6 +480,8 @@ mod tests {
             }
         }
         assert!(saved.is_some());
+        assert_eq!(list.list()[0].state, crate::transfers::State::Done);
+        assert_eq!(list.list()[0].done, 300_000);
         assert_eq!(
             std::fs::read(dir.join("dst").join("data.bin")).unwrap(),
             content

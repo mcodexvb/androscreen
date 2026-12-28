@@ -163,6 +163,106 @@ function render() {
   renderPairing(s.pairing);
 }
 
+// --- Files page ---
+
+function size(n) {
+  if (n < 1000) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1000; i++; } while (n >= 999.5 && i < units.length - 1);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+
+function timeLeft(t) {
+  if (!(t.bytes_per_sec > 0)) return "";
+  const s = Math.ceil((t.size - t.done) / t.bytes_per_sec);
+  if (s < 60) return ` · ${s} s left`;
+  return s < 3600 ? ` · ${Math.ceil(s / 60)} min left` : ` · ${(s / 3600).toFixed(1)} h left`;
+}
+
+function transferDetail(t) {
+  const where = t.incoming ? `from ${t.device}` : `to ${t.device}`;
+  switch (t.state) {
+    case "queued": return `Waiting · ${size(t.size)} ${where}`;
+    case "active":
+      if (t.done >= t.size) return `Finishing ${where}…`;
+      return `${size(t.done)} of ${size(t.size)} ${where}`
+        + (t.bytes_per_sec > 0 ? ` · ${size(t.bytes_per_sec)}/s` : "") + timeLeft(t);
+    case "done": return `${size(t.size)} ${where}` + (t.bytes_per_sec > 0 && t.size > 1e6 ? ` · ${size(t.bytes_per_sec)}/s` : "");
+    case "cancelled": return `Cancelled · ${where}`;
+    default: return `Failed ${where}. ${t.error}`;
+  }
+}
+
+// One row per file, kept between updates so buttons can be clicked while
+// the numbers change.
+const rows = new Map();
+
+function transferRow(t) {
+  const li = document.createElement("li");
+  const icon = document.createElement("span"); icon.className = "way";
+  icon.textContent = t.incoming ? "↓" : "↑";
+  icon.title = t.incoming ? "From the tablet" : "To the tablet";
+  const body = document.createElement("div"); body.className = "grow";
+  const name = document.createElement("div"); name.className = "file-name"; name.textContent = t.name; name.title = t.name;
+  const bar = document.createElement("progress"); bar.max = 1; bar.setAttribute("aria-label", t.name);
+  const detail = document.createElement("div"); detail.className = "file-detail";
+  const cancel = document.createElement("button"); cancel.textContent = "Cancel";
+  cancel.onclick = () => invoke("cancel_transfer", { id: t.id });
+  body.append(name, bar, detail);
+  li.append(icon, body, cancel);
+  return { li, bar, detail, cancel };
+}
+
+function renderFiles(f) {
+  const ready = f.targets.length > 0;
+  const chosen = f.targets.find((t) => t.id === f.target);
+  text($("files-title"), ready ? `Send files to ${chosen ? chosen.name : f.targets[0].name}` : "No tablet is ready for files");
+  text($("files-hint"), ready
+    ? "Drop files anywhere on this window, or choose them. They go to Downloads/AndroScreen on the tablet."
+    : "Open AndroScreen on a paired tablet on the same Wi-Fi or hotspot. It shows up here by itself; you don't need to share the screen.");
+  $("send-files").disabled = !ready;
+  $("target-field").classList.toggle("hidden", f.targets.length < 2);
+  const sel = $("file-target");
+  const items = JSON.stringify(f.targets);
+  if (sel.dataset.items !== items) {
+    sel.dataset.items = items;
+    sel.replaceChildren(...f.targets.map((t) => {
+      const o = document.createElement("option"); o.value = t.id; o.textContent = t.name; return o;
+    }));
+  }
+  if (sel !== document.activeElement) sel.value = String(f.target);
+
+  const open = f.transfers.filter((t) => t.state === "queued" || t.state === "active").length;
+  $("cancel-all").classList.toggle("hidden", open < 2);
+  $("clear-transfers").classList.toggle("hidden", f.transfers.length === open);
+  $("no-transfers").classList.toggle("hidden", f.transfers.length > 0);
+  const seen = new Set();
+  const list = $("transfers");
+  f.transfers.forEach((t, i) => {
+    seen.add(t.id);
+    let r = rows.get(t.id);
+    if (!r) { r = transferRow(t); rows.set(t.id, r); }
+    if (list.children[i] !== r.li) list.insertBefore(r.li, list.children[i] || null);
+    r.li.className = t.state;
+    const active = t.state === "active" || t.state === "queued";
+    r.bar.classList.toggle("hidden", !active);
+    r.cancel.classList.toggle("hidden", !active);
+    r.bar.value = t.size > 0 ? t.done / t.size : 0;
+    text(r.detail, transferDetail(t));
+  });
+  for (const [id, r] of rows) if (!seen.has(id)) { r.li.remove(); rows.delete(id); }
+}
+
+async function refreshFiles() {
+  renderFiles(await invoke("get_files"));
+}
+
+function showTab(tab) {
+  for (const x of document.querySelectorAll(".nav button")) x.classList.toggle("active", x.dataset.tab === tab);
+  for (const t of document.querySelectorAll(".tab")) t.classList.toggle("hidden", t.id !== "tab-" + tab);
+}
+
 function renderPairing(req) {
   const modal = $("pairing");
   if (!req) {
@@ -203,10 +303,7 @@ async function save(patch) {
 
 function wire() {
   for (const b of document.querySelectorAll(".nav button")) {
-    b.onclick = () => {
-      for (const x of document.querySelectorAll(".nav button")) x.classList.toggle("active", x === b);
-      for (const t of document.querySelectorAll(".tab")) t.classList.toggle("hidden", t.id !== "tab-" + b.dataset.tab);
-    };
+    b.onclick = () => showTab(b.dataset.tab);
   }
   $("share-toggle").onclick = async () => {
     $("share-toggle").disabled = true;
@@ -222,7 +319,15 @@ function wire() {
   $("share-clipboard").onchange = (e) => save({ share_clipboard: e.target.checked });
   $("allow-files").onchange = (e) => save({ allow_files: e.target.checked });
   $("allow-sound").onchange = (e) => save({ allow_sound: e.target.checked });
-  window.__TAURI__.event.listen("send-result", (e) => text($("send-result"), e.payload));
+  // Files were dropped on the window: show what happens to them.
+  listen("send-result", (e) => { showTab("files"); text($("send-result"), e.payload); });
+  $("file-target").onchange = async (e) => {
+    await invoke("choose_file_target", { id: Number(e.target.value) });
+    await refreshFiles();
+  };
+  $("cancel-all").onclick = () => invoke("cancel_transfer", { id: null });
+  $("clear-transfers").onclick = () => { text($("send-result"), ""); return invoke("clear_transfers"); };
+  $("open-folder").onclick = () => invoke("open_received_folder").catch((e) => text($("send-result"), String(e)));
   $("send-files").onclick = async () => {
     const out = $("send-result");
     try { text(out, await invoke("pick_and_send_files")); }
@@ -292,6 +397,8 @@ function wire() {
 
 wire();
 listen("changed", () => refresh());
+listen("transfers", () => refreshFiles());
 refresh();
+refreshFiles();
 // Keep the activity log and stats fresh.
-setInterval(refresh, 2000);
+setInterval(() => { refresh(); refreshFiles(); }, 2000);
