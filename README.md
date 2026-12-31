@@ -1,3 +1,81 @@
 # AndroScreen
 
-Use an Android phone as a touch screen (mirror or extended display) for a PC. Windows first, Linux later.
+Use an Android phone as a touch screen for your PC: mirror a monitor, or (soon)
+extend the desktop onto the phone as a second or third display, and control the
+PC by touching the phone. Windows first, Linux later.
+
+## Status
+
+| Milestone | What works | State |
+|---|---|---|
+| 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | **this release** |
+| 2. Touch back | Phone touches become real Windows multi-touch / pen input | next |
+| 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | planned |
+| 4. Wi-Fi polish | Discovery, pairing PIN, encryption | planned |
+| 5. Several phones | Third screen and beyond | planned |
+| 6. Linux host | PipeWire capture, uinput touch | planned |
+
+## Layout
+
+```
+crates/protocol   wire protocol shared by host and phone (Rust, mirrored in Kotlin)
+crates/host       PC app: capture (DXGI Desktop Duplication), H.264 encode, TCP server
+android/          phone app: connects, decodes with MediaCodec, sends touch events
+```
+
+## Try it (Windows + USB)
+
+1. On the phone, enable **Developer options → USB debugging** and plug it in.
+   `adb devices` should list it.
+2. Install the phone app: build it (below) or download the `androscreen-android`
+   artifact from the latest CI run, then `adb install app-debug.apk`.
+3. On the PC, run:
+   ```
+   androscreen --adb
+   ```
+   This sets up `adb reverse tcp:27183 tcp:27183` and waits for the phone.
+   Use `androscreen --list-displays` and `--display N` to pick a monitor.
+4. Open **AndroScreen** on the phone, keep `127.0.0.1`, tap **Connect**.
+
+### Over Wi-Fi
+
+Run `androscreen --bind 0.0.0.0` (allow it through Windows Firewall when asked)
+and type the PC's IP address in the app. Wi-Fi traffic is not encrypted yet, so
+only do this on a network you trust.
+
+### Useful options
+
+```
+--fps 60              target frame rate (default 30)
+--bitrate-kbps 12000  video bitrate (default 8000)
+--max-size 1280       cap the longer side of the video
+--source test-pattern stream a moving test image instead of the screen
+```
+
+## Building
+
+PC app (stable Rust):
+
+```
+cargo build --release          # target/release/androscreen(.exe)
+cargo test
+```
+
+Screen capture is Windows-only for now; on Linux the host runs with
+`--source test-pattern`, which is handy for testing the phone app.
+
+Phone app (JDK 17 and the Android SDK, or just open `android/` in Android Studio):
+
+```
+cd android
+./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Known limitations (milestone 1)
+
+- The mouse cursor is not drawn into the video.
+- Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
+  encoding (NVENC / Quick Sync / AMF via Media Foundation) is planned.
+- Touches are received and logged on the PC but not yet injected (milestone 2).
+- Rotated (portrait) monitors are streamed unrotated.
+- One phone at a time.

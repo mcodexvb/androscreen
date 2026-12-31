@@ -1,0 +1,85 @@
+package dev.androscreen.client
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+
+/**
+ * Mirror of crates/protocol/src/lib.rs. Every message is
+ * [type u8][length u32 BE][payload], all numbers big-endian.
+ */
+object Protocol {
+    const val VERSION = 1
+    const val DEFAULT_PORT = 27183
+    const val MAX_PAYLOAD = 16 * 1024 * 1024
+
+    const val HELLO: Int = 0x01
+    const val STREAM_CONFIG: Int = 0x02
+    const val VIDEO: Int = 0x10
+    const val TOUCH: Int = 0x20
+    const val PING: Int = 0x30
+    const val PONG: Int = 0x31
+    const val REQUEST_KEYFRAME: Int = 0x40
+
+    const val VIDEO_FLAG_CONFIG = 0b01
+    const val VIDEO_FLAG_KEYFRAME = 0b10
+
+    const val TOUCH_DOWN = 0
+    const val TOUCH_MOVE = 1
+    const val TOUCH_UP = 2
+    const val TOUCH_CANCEL = 3
+
+    class Frame(val type: Int, val payload: ByteArray)
+
+    class VideoPacket(val flags: Int, val ptsUs: Long, val data: ByteArray, val offset: Int) {
+        val size: Int get() = data.size - offset
+        val isConfig: Boolean get() = (flags and VIDEO_FLAG_CONFIG) != 0
+    }
+
+    /** Reads one frame, or returns null at a clean end of stream. */
+    fun read(input: DataInputStream): Frame? {
+        val type = input.read()
+        if (type < 0) return null
+        val len = input.readInt()
+        if (len < 0 || len > MAX_PAYLOAD) throw IOException("bad payload length $len")
+        val payload = ByteArray(len)
+        input.readFully(payload)
+        return Frame(type, payload)
+    }
+
+    fun write(out: DataOutputStream, type: Int, payload: ByteArray) {
+        out.writeByte(type)
+        out.writeInt(payload.size)
+        out.write(payload)
+    }
+
+    fun parseVideo(payload: ByteArray): VideoPacket {
+        if (payload.size < 9) throw IOException("video packet too short")
+        val buf = ByteBuffer.wrap(payload)
+        val flags = buf.get().toInt() and 0xff
+        val pts = buf.getLong()
+        return VideoPacket(flags, pts, payload, 9)
+    }
+
+    fun touch(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float): ByteArray =
+        ByteBuffer.allocate(14)
+            .put(action.toByte())
+            .put(pointerId.toByte())
+            .putFloat(x)
+            .putFloat(y)
+            .putFloat(pressure)
+            .array()
+
+    fun u64(value: Long): ByteArray = ByteBuffer.allocate(8).putLong(value).array()
+
+    fun readU64(payload: ByteArray): Long = ByteBuffer.wrap(payload).getLong()
+
+    /** JSON for the Hello message. Built by hand to avoid a JSON dependency. */
+    fun hello(deviceName: String, width: Int, height: Int, densityDpi: Int): ByteArray {
+        val name = deviceName.replace("\\", "\\\\").replace("\"", "\\\"")
+        return ("{\"protocol_version\":$VERSION,\"device_name\":\"$name\"," +
+            "\"screen_width\":$width,\"screen_height\":$height,\"density_dpi\":$densityDpi}")
+            .toByteArray(Charsets.UTF_8)
+    }
+}
