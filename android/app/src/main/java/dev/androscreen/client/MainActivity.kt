@@ -40,6 +40,9 @@ class MainActivity : Activity(), StreamClient.Listener {
     private lateinit var stats: TextView
 
     private var client: StreamClient? = null
+    private lateinit var pcList: LinearLayout
+    private lateinit var panelScroll: android.widget.ScrollView
+    private val paired by lazy { PairedHosts(this) }
     @Volatile private var surface: Surface? = null
     private var surfaceReady = CountDownLatch(1)
     private var videoWidth = 0
@@ -48,8 +51,23 @@ class MainActivity : Activity(), StreamClient.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Draw under the status and navigation bars (and any camera cutout), so
+        // the video can use every pixel once the bars are hidden.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         buildUi()
         setContentView(root)
+        // Re-fit the video whenever the available area changes (bars hidden, rotation).
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+            if (videoWidth > 0 && (r - l != or_ - ol || b - t != ob - ot)) root.post { layoutSurface() }
+        }
+        scan()
     }
 
     private fun buildUi() {
@@ -70,6 +88,7 @@ class MainActivity : Activity(), StreamClient.Listener {
             }
         })
         surfaceView.setOnTouchListener { v, e -> onSurfaceTouch(v, e) }
+        surfaceView.setOnHoverListener { v, e -> onSurfaceHover(v, e) }
         root.addView(surfaceView, FrameLayout.LayoutParams(0, 0, Gravity.CENTER))
 
         stats = TextView(this).apply {
@@ -92,10 +111,20 @@ class MainActivity : Activity(), StreamClient.Listener {
             setTextColor(Color.WHITE)
         })
         panel.addView(TextView(this).apply {
-            text = "USB: run \"androscreen --adb\" on the PC and keep 127.0.0.1.\n" +
-                "Wi-Fi: run \"androscreen --bind 0.0.0.0\" and enter the PC's IP."
+            text = "PCs on this Wi-Fi:"
             setTextColor(Color.LTGRAY)
-            setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        })
+        pcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(pcList)
+        panel.addView(Button(this).apply {
+            text = "Search again"
+            setOnClickListener { scan() }
+        })
+        panel.addView(TextView(this).apply {
+            text = "Or type an address (USB with \"androscreen --adb\": 127.0.0.1):"
+            setTextColor(Color.LTGRAY)
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
         })
         hostField = EditText(this).apply {
             setText(prefs.getString("host", "127.0.0.1"))
@@ -110,7 +139,8 @@ class MainActivity : Activity(), StreamClient.Listener {
             text = "Connect"
             setOnClickListener {
                 prefs.edit().putString("host", hostField.text.toString().trim()).apply()
-                connect()
+                val (h, p) = parseAddress(hostField.text.toString())
+                connect(h, p)
             }
         })
         status = TextView(this).apply {
@@ -118,18 +148,72 @@ class MainActivity : Activity(), StreamClient.Listener {
             setPadding(0, (8 * dp).toInt(), 0, 0)
         }
         panel.addView(status)
-        root.addView(panel, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        panelScroll = android.widget.ScrollView(this).apply { addView(panel) }
+        root.addView(panelScroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
     }
 
-    private fun connect() {
-        val (host, port) = parseAddress(hostField.text.toString())
+    private fun connect(host: String, port: Int) {
+        if (client != null) return
         val size = screenSize()
-        val hello = Protocol.hello(
+        val info = Protocol.HelloInfo(
             "${Build.MANUFACTURER} ${Build.MODEL}", size.first, size.second, resources.displayMetrics.densityDpi)
         status.text = "Connecting to $host:$port…"
         surfaceReady = CountDownLatch(1)
-        client = StreamClient(host, port, hello, this).also { it.start() }
+        client = StreamClient(host, port, info, paired, this).also { it.start() }
+    }
+
+    /** Looks for PCs on the network and lists them as buttons. */
+    private fun scan() {
+        pcList.removeAllViews()
+        pcList.addView(TextView(this).apply { text = "Searching…"; setTextColor(Color.GRAY) })
+        Thread {
+            val found = try { Discovery.scan() } catch (e: Exception) { emptyList() }
+            runOnUiThread { showFound(found) }
+        }.start()
+    }
+
+    private fun showFound(found: List<Discovery.Found>) {
+        pcList.removeAllViews()
+        if (found.isEmpty()) {
+            pcList.addView(TextView(this).apply {
+                text = "None found. Is AndroScreen running on the PC, on the same Wi-Fi?"
+                setTextColor(Color.GRAY)
+            })
+            return
+        }
+        for (f in found) {
+            val isPaired = paired.get(f.fingerprint) != null
+            pcList.addView(Button(this).apply {
+                text = if (isPaired) "${f.name}  ·  paired" else "${f.name}  ·  new"
+                setOnClickListener { connect(f.address, f.port) }
+            })
+        }
+    }
+
+    // --- pairing (called on the client's thread) ---
+
+    override fun confirmPairing(code: String, identityChanged: Boolean): Boolean {
+        val answer = java.util.concurrent.SynchronousQueue<Boolean>()
+        runOnUiThread {
+            val warning = if (identityChanged) {
+                "\n\nWarning: a different PC used to answer at this address. Only continue if you reinstalled AndroScreen on it."
+            } else ""
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Pair with this PC?")
+                .setMessage("Check that the PC shows the same code:\n\n$code$warning")
+                .setCancelable(false)
+                .setPositiveButton("Codes match") { _, _ -> answer.offer(true) }
+                .setNegativeButton("Cancel") { _, _ -> answer.offer(false) }
+                .show()
+                .findViewById<TextView>(android.R.id.message)?.textSize = 22f
+            status.text = "Confirm the code on both the tablet and the PC"
+        }
+        return answer.poll(130, TimeUnit.SECONDS) ?: false
+    }
+
+    override fun onPaired(hostName: String) {
+        runOnUiThread { status.text = "Paired with $hostName" }
     }
 
     private fun disconnect() {
@@ -167,7 +251,7 @@ class MainActivity : Activity(), StreamClient.Listener {
         runOnUiThread {
             videoWidth = width
             videoHeight = height
-            panel.visibility = View.GONE
+            panelScroll.visibility = View.GONE
             enterImmersive()
             layoutSurface()
             surfaceView.visibility = View.VISIBLE
@@ -188,7 +272,7 @@ class MainActivity : Activity(), StreamClient.Listener {
             client = null
             surfaceView.visibility = View.GONE
             stats.text = ""
-            panel.visibility = View.VISIBLE
+            panelScroll.visibility = View.VISIBLE
             status.text = if (error != null) "Disconnected: ${error.message ?: error.javaClass.simpleName}" else "Disconnected"
         }
     }
@@ -214,18 +298,45 @@ class MainActivity : Activity(), StreamClient.Listener {
 
     private fun onSurfaceTouch(v: View, e: MotionEvent): Boolean {
         val c = client ?: return false
-        fun send(action: Int, i: Int) {
-            val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
-            val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
-            c.sendTouch(action, e.getPointerId(i) and 0xff, x, y, e.getPressure(i).coerceIn(0f, 1f))
-        }
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(Protocol.TOUCH_DOWN, e.actionIndex)
-            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) send(Protocol.TOUCH_MOVE, i)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(Protocol.TOUCH_UP, e.actionIndex)
-            MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) send(Protocol.TOUCH_CANCEL, i)
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_DOWN)
+            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_MOVE)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                sendPointer(c, v, e, e.actionIndex, Protocol.TOUCH_UP)
+            MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) sendPointer(c, v, e, i, Protocol.TOUCH_CANCEL)
         }
         return true
+    }
+
+    /** Pen hovering above the screen (S Pen and other active styluses). */
+    private fun onSurfaceHover(v: View, e: MotionEvent): Boolean {
+        val c = client ?: return false
+        if (!isPen(e, 0)) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_MOVE)
+            MotionEvent.ACTION_HOVER_EXIT -> sendPointer(c, v, e, 0, Protocol.TOUCH_HOVER_EXIT)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun isPen(e: MotionEvent, i: Int): Boolean {
+        val t = e.getToolType(i)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun sendPointer(c: StreamClient, v: View, e: MotionEvent, i: Int, action: Int) {
+        val tool = when (e.getToolType(i)) {
+            MotionEvent.TOOL_TYPE_STYLUS -> Protocol.TOOL_PEN
+            MotionEvent.TOOL_TYPE_ERASER -> Protocol.TOOL_ERASER
+            else -> Protocol.TOOL_FINGER
+        }
+        val buttons = if ((e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) Protocol.BUTTON_BARREL else 0
+        val x = (e.getX(i) / v.width).coerceIn(0f, 1f)
+        val y = (e.getY(i) / v.height).coerceIn(0f, 1f)
+        c.sendTouch(action, e.getPointerId(i) and 0xff, tool, buttons, x, y, e.getPressure(i).coerceIn(0f, 1f))
     }
 
     private fun enterImmersive() {

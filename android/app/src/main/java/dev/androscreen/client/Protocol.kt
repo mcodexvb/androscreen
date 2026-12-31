@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
  * [type u8][length u32 BE][payload], all numbers big-endian.
  */
 object Protocol {
-    const val VERSION = 1
+    const val VERSION = 3
     const val DEFAULT_PORT = 27183
     const val MAX_PAYLOAD = 16 * 1024 * 1024
 
@@ -21,6 +21,11 @@ object Protocol {
     const val PING: Int = 0x30
     const val PONG: Int = 0x31
     const val REQUEST_KEYFRAME: Int = 0x40
+    const val PAIR_COMMIT: Int = 0x50
+    const val PAIR_NONCE: Int = 0x51
+    const val PAIR_REVEAL: Int = 0x52
+    const val PAIR_CONFIRM: Int = 0x53
+    const val PAIR_RESULT: Int = 0x54
 
     const val VIDEO_FLAG_CONFIG = 0b01
     const val VIDEO_FLAG_KEYFRAME = 0b10
@@ -29,6 +34,14 @@ object Protocol {
     const val TOUCH_MOVE = 1
     const val TOUCH_UP = 2
     const val TOUCH_CANCEL = 3
+    const val TOUCH_HOVER_MOVE = 4
+    const val TOUCH_HOVER_EXIT = 5
+
+    const val TOOL_FINGER = 0
+    const val TOOL_PEN = 1
+    const val TOOL_ERASER = 2
+
+    const val BUTTON_BARREL = 0b01
 
     class Frame(val type: Int, val payload: ByteArray)
 
@@ -62,10 +75,14 @@ object Protocol {
         return VideoPacket(flags, pts, payload, 9)
     }
 
-    fun touch(action: Int, pointerId: Int, x: Float, y: Float, pressure: Float): ByteArray =
-        ByteBuffer.allocate(14)
+    fun touch(
+        action: Int, pointerId: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float,
+    ): ByteArray =
+        ByteBuffer.allocate(16)
             .put(action.toByte())
             .put(pointerId.toByte())
+            .put(tool.toByte())
+            .put(buttons.toByte())
             .putFloat(x)
             .putFloat(y)
             .putFloat(pressure)
@@ -76,10 +93,17 @@ object Protocol {
     fun readU64(payload: ByteArray): Long = ByteBuffer.wrap(payload).getLong()
 
     /** JSON for the Hello message. Built by hand to avoid a JSON dependency. */
-    fun hello(deviceName: String, width: Int, height: Int, densityDpi: Int): ByteArray {
-        val name = deviceName.replace("\\", "\\\\").replace("\"", "\\\"")
-        return ("{\"protocol_version\":$VERSION,\"device_name\":\"$name\"," +
-            "\"screen_width\":$width,\"screen_height\":$height,\"density_dpi\":$densityDpi}")
-            .toByteArray(Charsets.UTF_8)
+    class HelloInfo(val deviceName: String, val width: Int, val height: Int, val densityDpi: Int)
+
+    fun hello(info: HelloInfo, token: String?, pair: Boolean): ByteArray {
+        val o = org.json.JSONObject()
+            .put("protocol_version", VERSION)
+            .put("device_name", info.deviceName)
+            .put("screen_width", info.width)
+            .put("screen_height", info.height)
+            .put("density_dpi", info.densityDpi)
+            .put("pair", pair)
+        if (token != null) o.put("token", token)
+        return o.toString().toByteArray(Charsets.UTF_8)
     }
 }

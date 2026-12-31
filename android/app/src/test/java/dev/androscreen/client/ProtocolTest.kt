@@ -12,8 +12,11 @@ class ProtocolTest {
     @Test
     fun touchLayoutMatchesRust() {
         // Same bytes as touch_wire_layout_is_stable in crates/protocol/src/lib.rs.
-        val expected = byteArrayOf(0, 1, 0x3f, 0, 0, 0, 0x3f, 0x80.toByte(), 0, 0, 0x3f, 0x80.toByte(), 0, 0)
-        assertArrayEquals(expected, Protocol.touch(Protocol.TOUCH_DOWN, 1, 0.5f, 1.0f, 1.0f))
+        val expected = byteArrayOf(0, 1, 1, 1, 0x3f, 0, 0, 0, 0x3f, 0x80.toByte(), 0, 0, 0x3f, 0x80.toByte(), 0, 0)
+        val actual = Protocol.touch(
+            Protocol.TOUCH_DOWN, 1, Protocol.TOOL_PEN, Protocol.BUTTON_BARREL, 0.5f, 1.0f, 1.0f,
+        )
+        assertArrayEquals(expected, actual)
     }
 
     @Test
