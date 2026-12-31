@@ -30,6 +30,42 @@ object Pairing {
     }
 
     fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    /**
+     * The PC's optional pairing password, proved without sending it. Mirrors
+     * `password_key` / `password_proof` in crates/protocol/src/pairing.rs.
+     */
+    fun passwordProof(password: String, certFingerprint: ByteArray, hostNonce: ByteArray, phoneNonce: ByteArray): ByteArray {
+        val salt = "androscreen-password-v1".toByteArray(Charsets.US_ASCII) + certFingerprint
+        val key = pbkdf2(password.toByteArray(Charsets.UTF_8), salt, PASSWORD_ROUNDS)
+        val msg = "androscreen-password-proof-v1".toByteArray(Charsets.US_ASCII) + certFingerprint + hostNonce + phoneNonce
+        return hmac(key, msg)
+    }
+
+    private const val PASSWORD_ROUNDS = 100_000
+
+    fun hmac(key: ByteArray, msg: ByteArray): ByteArray {
+        // An empty password is a valid HMAC key, but SecretKeySpec refuses empty keys;
+        // HMAC pads keys with zeros, so one zero byte gives the same result.
+        val k = if (key.isEmpty()) ByteArray(1) else key
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(k, "HmacSHA256"))
+        return mac.doFinal(msg)
+    }
+
+    /** PBKDF2-HMAC-SHA256, one 32-byte block. */
+    fun pbkdf2(password: ByteArray, salt: ByteArray, rounds: Int): ByteArray {
+        val k = if (password.isEmpty()) ByteArray(1) else password
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(k, "HmacSHA256"))
+        var u = mac.doFinal(salt + byteArrayOf(0, 0, 0, 1))
+        val out = u.copyOf()
+        for (i in 1 until rounds) {
+            u = mac.doFinal(u)
+            for (j in out.indices) out[j] = (out[j].toInt() xor u[j].toInt()).toByte()
+        }
+        return out
+    }
 }
 
 /**

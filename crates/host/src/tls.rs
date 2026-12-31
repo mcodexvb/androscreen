@@ -6,7 +6,8 @@
 //!
 //! A TLS connection is one state machine, but we read on one thread and write
 //! on another. [`split`] shares the state behind a mutex and does raw socket
-//! reads without holding it, so a blocked read never stalls video writes.
+//! reads and writes without holding it, so a blocked read never stalls video
+//! writes, and a write waiting for a slow network never stalls reading.
 
 use crate::identity::Identity;
 use anyhow::{Context, Result};
@@ -134,12 +135,17 @@ pub fn accept(
 
 pub struct TlsReader {
     conn: Arc<Mutex<ServerConnection>>,
+    out: Arc<Mutex<Vec<u8>>>,
     sock: TcpStream,
     guard: Guard,
+    /// Bytes from the socket that rustls hasn't taken yet.
+    pending: Vec<u8>,
+    taken: usize,
 }
 
 pub struct TlsWriter {
     conn: Arc<Mutex<ServerConnection>>,
+    out: Arc<Mutex<Vec<u8>>>,
     sock: TcpStream,
 }
 
@@ -149,75 +155,113 @@ pub fn split(
     guard: Guard,
 ) -> io::Result<(TlsReader, TlsWriter)> {
     let conn = Arc::new(Mutex::new(conn));
+    let out = Arc::new(Mutex::new(Vec::new()));
     Ok((
         TlsReader {
             conn: conn.clone(),
+            out: out.clone(),
             sock: sock.try_clone()?,
             guard,
+            pending: Vec::new(),
+            taken: 0,
         },
-        TlsWriter { conn, sock },
+        TlsWriter { conn, out, sock },
     ))
 }
 
-fn flush_tls(conn: &mut ServerConnection, mut sock: &TcpStream) -> io::Result<()> {
-    while conn.wants_write() {
-        conn.write_tls(&mut sock)?;
-    }
-    Ok(())
+/// Sends what `fill` and TLS itself have to send. `out` is held for the
+/// whole time, so records leave in the order they were made; the
+/// connection only while they are made, never while the socket blocks.
+/// (Always lock `out` before `conn`.)
+fn send_tls<T>(
+    conn: &Mutex<ServerConnection>,
+    out: &Mutex<Vec<u8>>,
+    mut sock: &TcpStream,
+    fill: impl FnOnce(&mut ServerConnection) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut out = out.lock().unwrap();
+    out.clear();
+    let result = {
+        let mut conn = conn.lock().unwrap();
+        let r = fill(&mut conn)?;
+        while conn.wants_write() {
+            conn.write_tls(&mut *out)?;
+        }
+        r
+    };
+    sock.write_all(&out)?;
+    Ok(result)
 }
 
 impl Read for TlsReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut raw = [0u8; 16 * 1024];
         loop {
-            {
-                let mut conn = self.conn.lock().unwrap();
-                match conn.reader().read(buf) {
-                    Ok(n) => return Ok(n),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            // Block on the socket without holding the lock.
-            let n = self.guard.read(&self.sock, &mut raw)?;
             let mut conn = self.conn.lock().unwrap();
+            // Hand out what's already decrypted first: rustls holds only
+            // so much plaintext, and refuses more records ("received
+            // plaintext buffer full") until it has been read. Feeding it a
+            // whole socket read at once broke big bursts from the tablet
+            // (camera video) and ended the session.
+            match conn.reader().read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            if self.taken < self.pending.len() {
+                let mut rest = &self.pending[self.taken..];
+                let before = rest.len();
+                conn.read_tls(&mut rest)?;
+                if rest.len() == before {
+                    return Err(io::Error::other("TLS: the connection took no more data"));
+                }
+                self.taken += before - rest.len();
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                // Rare: TLS has something to say itself (a key update).
+                let answer = conn.wants_write();
+                drop(conn);
+                if answer {
+                    send_tls(&self.conn, &self.out, &self.sock, |_| Ok(()))?;
+                }
+                continue;
+            }
+            drop(conn);
+            // Block on the socket without holding the lock.
+            self.pending.resize(16 * 1024, 0);
+            self.taken = 0;
+            let n = match self.guard.read(&self.sock, &mut self.pending) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.pending.clear();
+                    return Err(e);
+                }
+            };
+            self.pending.truncate(n);
             if n == 0 {
                 // Peer closed without close_notify: report end of stream.
                 return Ok(0);
             }
-            let mut rest = &raw[..n];
-            while !rest.is_empty() {
-                conn.read_tls(&mut rest)?;
-                conn.process_new_packets()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            }
-            flush_tls(&mut conn, &self.sock)?;
         }
     }
 }
 
 impl Write for TlsWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
-        let n = conn.writer().write(buf)?;
-        flush_tls(&mut conn, &self.sock)?;
-        Ok(n)
+        send_tls(&self.conn, &self.out, &self.sock, |c| c.writer().write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        conn.writer().flush()?;
-        flush_tls(&mut conn, &self.sock)
+        send_tls(&self.conn, &self.out, &self.sock, |c| c.writer().flush())
     }
 }
 
 impl TlsWriter {
     /// Sends close_notify and shuts the socket down.
     pub fn close(&mut self) {
-        if let Ok(mut conn) = self.conn.lock() {
-            conn.send_close_notify();
-            let _ = flush_tls(&mut conn, &self.sock);
-        }
+        let _ = send_tls(&self.conn, &self.out, &self.sock, |c| {
+            c.send_close_notify();
+            Ok(())
+        });
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
     }
 }

@@ -1,0 +1,13 @@
+{
+  // AndroScreen relay: a fallback path when the tablet can't reach the PC
+  // directly or through hole punching. Deployed by CI (see .github/workflows).
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "androscreen-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "observability": { "enabled": false }
+}

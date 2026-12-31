@@ -80,6 +80,7 @@ impl FrameSource for TestPattern {
             width: self.width,
             height: self.height,
             stride: self.width as usize * 4,
+            dirty: None,
         }))
     }
 }

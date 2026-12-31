@@ -7,3 +7,7 @@ android/.idea/
 *.iml
 .DS_Store
 crates/desktop/gen/
+android/app/src/main/jniLibs/
+relay/node_modules/
+relay/dist/
+relay/.wrangler/
