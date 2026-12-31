@@ -1,0 +1,7 @@
+[package]
+name = "androscreen-camshare"
+version.workspace = true
+edition.workspace = true
+description = "Shared-memory frame layout between AndroScreen and its virtual camera"
+
+[dependencies]

@@ -45,6 +45,12 @@ impl ConsoleApprover {
     }
 }
 
+impl Default for ConsoleApprover {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Approver for ConsoleApprover {
     fn approve(
         &self,

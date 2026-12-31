@@ -34,14 +34,27 @@ impl VirtualMonitor {
     /// the PC's own monitors keep their modes.
     pub fn create(width: u32, height: u32, keep: bool) -> Result<Self> {
         let settings = settings_path();
-        if !settings.exists() {
+        if !driver_installed() {
             bail!(
-                "extend mode needs the Virtual Display Driver, which isn't installed \
-                 ({} not found). Install it with:\n  winget install --id=VirtualDrivers.Virtual-Display-Driver -e",
+                "Second screen needs the Virtual Display Driver, which isn't installed. \
+                 Use Install in AndroScreen on the PC. If you installed it with winget and \
+                 this still shows, open the \"Virtual Driver Control\" app it added and \
+                 click Install there, then connect again."
+            );
+        }
+        // Without its settings file the driver uses its built-in modes; the
+        // closest one is used then.
+        // Both ways round, so the tablet can turn later without restarting
+        // the driver.
+        let settings_changed = settings.exists()
+            && (ensure_resolution(&settings, width, height)
+                | ensure_resolution(&settings, height, width));
+        if !settings.exists() {
+            log::warn!(
+                "{} not found; the virtual monitor uses the driver's built-in resolutions",
                 settings.display()
             );
         }
-        let settings_changed = ensure_resolution(&settings, width, height);
 
         // SETDISPLAYCOUNT restarts the driver, which also makes it reload its
         // settings. Skip it when the monitor is already there and nothing changed,
@@ -139,10 +152,102 @@ fn detach_all() {
     unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
 }
 
+/// Where the driver reads its settings: the folder in the registry value
+/// HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH (set by its
+/// installers), else C:\VirtualDisplayDriver, as the driver itself does.
 fn settings_path() -> PathBuf {
-    std::env::var_os("ANDROSCREEN_VDD_SETTINGS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SETTINGS))
+    if let Some(p) = std::env::var_os("ANDROSCREEN_VDD_SETTINGS") {
+        return PathBuf::from(p);
+    }
+    match registry_folder() {
+        Some(dir) => PathBuf::from(dir).join("vdd_settings.xml"),
+        None => PathBuf::from(DEFAULT_SETTINGS),
+    }
+}
+
+fn registry_folder() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\MikeTheTech\\VirtualDisplayDriver"),
+            w!("VDDPATH"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    }
+    .ok()
+    .ok()?;
+    let n = (len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    let s = s.trim_end_matches('\0').trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Signs that Windows has the driver, whichever installer was used and
+/// wherever it keeps its settings.
+fn driver_file_present() -> bool {
+    let windir =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+    // The file the driver's INF copies in.
+    if windir.join("System32\\drivers\\UMDF\\MttVDD.dll").exists() {
+        return true;
+    }
+    // The driver package in the driver store (pnputil /add-driver).
+    let in_store = std::fs::read_dir(windir.join("System32\\DriverStore\\FileRepository"))
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("mttvdd.inf_")
+            })
+        })
+        .unwrap_or(false);
+    in_store || umdf_service_registered() || pipe_open()
+}
+
+/// The UMDF host registers the driver's service here when it is installed.
+fn umdf_service_registered() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let mut key = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\MttVDD"),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_ok();
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+    }
+    ok
+}
+
+/// The running driver's control pipe.
+fn pipe_open() -> bool {
+    std::fs::read_dir(r"\\.\pipe\")
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("MTTVirtualDisplayPipe")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Adds the phone's resolution to VDD's list if needed. Returns true if the
@@ -519,6 +624,21 @@ fn pick_mode(modes: &[(u32, u32, u32)], width: u32, height: u32) -> Option<(u32,
                 .then((a.2 == 60).cmp(&(b.2 == 60)))
         })
         .copied()
+}
+
+/// Whether the Virtual Display Driver is installed: its settings file is
+/// there (the installer puts it there) or Windows lists its display.
+pub fn driver_installed() -> bool {
+    settings_path().exists() || driver_file_present() || list_adapters().iter().any(is_vdd_adapter)
+}
+
+/// Turns the virtual monitor `device` (portrait or landscape) to
+/// `width`x`height`.
+pub fn resize(device: &str, width: u32, height: u32) -> Result<()> {
+    set_mode(device, width, height)?;
+    // Give Windows a moment to finish the mode switch before capturing.
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
 }
 
 #[cfg(test)]
