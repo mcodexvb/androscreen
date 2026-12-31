@@ -9,9 +9,9 @@ PC by touching the phone. Windows first, Linux later.
 | Milestone | What works | State |
 |---|---|---|
 | 1. Mirror over USB | PC monitor streamed to the phone (H.264), also over Wi-Fi | done |
-| 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | **this release** |
-| 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | planned |
-| 4. Wi-Fi polish | Discovery, pairing PIN, encryption | planned |
+| 2. Touch back | Phone touches become real Windows multi-touch / pen input (pressure, hover, barrel button, eraser) | done |
+| 3. Extend | Phone becomes a new monitor via [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) | done |
+| 4. Secure Wi-Fi | TLS encryption, one-time pairing with a 6-digit code, LAN discovery | **this release** |
 | 5. Several phones | Third screen and beyond | planned |
 | 6. Linux host | PipeWire capture, uinput touch | planned |
 
@@ -37,11 +37,47 @@ android/          phone app: connects, decodes with MediaCodec, sends touch even
    Use `androscreen --list-displays` and `--display N` to pick a monitor.
 4. Open **AndroScreen** on the phone, keep `127.0.0.1`, tap **Connect**.
 
+### As a second monitor (extend mode)
+
+1. Install the free, open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+   once (it is signed; Windows 10/11):
+   ```
+   winget install --id=VirtualDrivers.Virtual-Display-Driver -e
+   ```
+2. Run `androscreen --adb --extend` and connect from the phone.
+
+AndroScreen adds a monitor with the phone's exact resolution, streams it, and
+removes it again when the phone disconnects (`--keep-display` keeps it). Arrange
+it next to your main screen in **Settings → System → Display** like any monitor;
+Windows remembers the position.
+
+Adding a resolution the driver doesn't list yet (such as a tablet's 2000x1200)
+writes to `C:\VirtualDisplayDriver\vdd_settings.xml`, which needs administrator
+rights the first time. Without them the closest listed size is used.
+
 ### Over Wi-Fi
 
-Run `androscreen --bind 0.0.0.0` (allow it through Windows Firewall when asked)
-and type the PC's IP address in the app. Wi-Fi traffic is not encrypted yet, so
-only do this on a network you trust.
+Run `androscreen` (it listens on all networks by default; allow it through
+Windows Firewall when asked). Open the app on the phone: PCs on the same Wi-Fi
+appear in a list. Tap one.
+
+### Security and pairing
+
+Every connection, USB or Wi-Fi, is encrypted with TLS. The first time a phone
+connects, the PC and the phone both show the same 6-digit code; accept on both
+(type `y` in the PC window). After that the phone reconnects without asking,
+and nobody else can connect without being approved at the PC.
+
+The code is derived so that a device sitting between the phone and the PC
+can't make the two codes match (a commit-then-reveal exchange; see
+`crates/protocol/src/pairing.rs`). The PC stores only a hash of each phone's
+access token, in `%APPDATA%\AndroScreen`.
+
+```
+androscreen --list-paired     show paired phones
+androscreen --forget-paired   unpair all phones
+androscreen --bind 127.0.0.1  USB only, not reachable over Wi-Fi
+```
 
 ### Useful options
 
@@ -84,7 +120,6 @@ cd android
 
 ## Known limitations
 
-- The mouse cursor is not drawn into the video.
 - Encoding is software (OpenH264). Fine for 1080p30 on most CPUs; hardware
   encoding (NVENC / Quick Sync / AMF via Media Foundation) is planned.
 - Touch and pen injection are Windows-only; on Linux they are logged.

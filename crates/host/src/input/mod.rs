@@ -400,24 +400,28 @@ fn make_injector(rect: Option<Rect>, enabled: bool) -> Box<dyn Injector> {
 
 /// Starts the input thread for one session. Dropping the returned sender
 /// releases any contacts still held and stops the thread.
-pub fn spawn(rect: Option<Rect>, enabled: bool) -> Sender<TouchEvent> {
+/// Where touches land on the desktop. The capture side updates it when the
+/// monitor moves or changes resolution.
+pub type SharedRect = std::sync::Arc<std::sync::Mutex<Option<Rect>>>;
+
+pub fn spawn(shared: SharedRect, enabled: bool) -> Sender<TouchEvent> {
     let (tx, rx) = mpsc::channel::<TouchEvent>();
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
-            let mut injector = make_injector(rect, enabled);
-            let rect = rect.unwrap_or(Rect {
-                left: 0,
-                top: 0,
-                width: 1,
-                height: 1,
-            });
+            let mut injector = make_injector(*shared.lock().unwrap(), enabled);
             let mut touch = TouchTracker::default();
             let mut pen = PenTracker::default();
             let mut errors = ErrorLog::default();
             loop {
                 match rx.recv_timeout(KEEPALIVE) {
                     Ok(ev) => {
+                        let rect = shared.lock().unwrap().unwrap_or(Rect {
+                            left: 0,
+                            top: 0,
+                            width: 1,
+                            height: 1,
+                        });
                         let point = rect.map(ev.x, ev.y);
                         match ev.tool {
                             Tool::Finger => {
