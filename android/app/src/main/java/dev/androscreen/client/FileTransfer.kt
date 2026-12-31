@@ -11,38 +11,90 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 
-/** Files arriving from the PC, saved in Downloads/AndroScreen. */
-class IncomingFiles(private val context: Context) {
-    private class Incoming(val name: String, val size: Long, val out: OutputStream, val uri: Uri?, val file: File?) {
-        var received = 0L
+/** A file being saved in Downloads/AndroScreen. Not visible to other apps until [commit]. */
+class DownloadSink(private val context: Context, offered: String) : FileLink.Sink {
+    override val name = safeName(offered)
+    private val uri: Uri?
+    private val file: File?
+    private val out: OutputStream
+
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AndroScreen")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("could not create $name")
+            file = null
+            out = context.contentResolver.openOutputStream(uri) ?: throw IOException("could not open $name")
+        } else {
+            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "AndroScreen")
+            dir.mkdirs()
+            uri = null
+            file = unique(dir, name)
+            out = FileOutputStream(file)
+        }
     }
+
+    override fun write(buf: ByteArray, length: Int) = write(buf, 0, length)
+
+    fun write(buf: ByteArray, offset: Int, length: Int) = out.write(buf, offset, length)
+
+    override fun commit() {
+        out.close()
+        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        }
+    }
+
+    override fun discard() {
+        try { out.close() } catch (ignored: Exception) {}
+        try {
+            if (uri != null) context.contentResolver.delete(uri, null, null)
+            file?.delete()
+        } catch (ignored: Exception) {}
+    }
+
+    private fun unique(dir: File, name: String): File {
+        var f = File(dir, name)
+        var n = 2
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        while (f.exists()) f = File(dir, "$stem ($n)$ext").also { n++ }
+        return f
+    }
+
+    companion object {
+        fun safeName(name: String): String {
+            val base = name.substringAfterLast('/').substringAfterLast('\\')
+                .map { if (it.isISOControl() || it in "<>:\"/\\|?*") '_' else it }
+                .joinToString("").trim().trimEnd('.', ' ')
+            return if (base.isEmpty() || base == "." || base == "..") "file" else base.take(200)
+        }
+    }
+}
+
+/**
+ * Files arriving over the screen connection. Used when there is no
+ * [FileLink]: over the internet, or with an older PC app.
+ */
+class IncomingFiles(private val context: Context) {
+    private class Incoming(val size: Long, val sink: DownloadSink) { var received = 0L }
 
     private val files = HashMap<Int, Incoming>()
 
     fun offer(payload: ByteArray) {
         val o = JSONObject(String(payload, Charsets.UTF_8))
-        val id = o.getInt("id")
-        val name = safeName(o.getString("name"))
-        val size = o.getLong("size")
+        val name = o.getString("name")
         try {
-            files[id] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AndroScreen")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw java.io.IOException("could not create $name")
-                Incoming(name, size, context.contentResolver.openOutputStream(uri)!!, uri, null)
-            } else {
-                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "AndroScreen")
-                dir.mkdirs()
-                val f = unique(dir, name)
-                Incoming(name, size, FileOutputStream(f), null, f)
-            }
+            files[o.getInt("id")] = Incoming(o.getLong("size"), DownloadSink(context, name))
         } catch (e: Exception) {
             Log.w(TAG, "could not save $name", e)
         }
@@ -58,9 +110,9 @@ class IncomingFiles(private val context: Context) {
             return
         }
         try {
-            f.out.write(payload, 4, payload.size - 4)
+            f.sink.write(payload, 4, payload.size - 4)
         } catch (e: Exception) {
-            Log.w(TAG, "writing ${f.name}", e)
+            Log.w(TAG, "writing ${f.sink.name}", e)
             discard(id)
         }
     }
@@ -76,11 +128,14 @@ class IncomingFiles(private val context: Context) {
             return null
         }
         files.remove(id)
-        try { f.out.close() } catch (ignored: Exception) {}
-        if (f.uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            context.contentResolver.update(f.uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        return try {
+            f.sink.commit()
+            f.sink.name
+        } catch (e: Exception) {
+            Log.w(TAG, "saving ${f.sink.name}", e)
+            f.sink.discard()
+            null
         }
-        return f.name
     }
 
     /** Throws away half-received files (the connection dropped). */
@@ -89,33 +144,11 @@ class IncomingFiles(private val context: Context) {
     }
 
     private fun discard(id: Int) {
-        val f = files.remove(id) ?: return
-        try { f.out.close() } catch (ignored: Exception) {}
-        try {
-            if (f.uri != null) context.contentResolver.delete(f.uri, null, null)
-            f.file?.delete()
-        } catch (ignored: Exception) {}
-    }
-
-    private fun unique(dir: File, name: String): File {
-        var f = File(dir, name)
-        var n = 2
-        val dot = name.lastIndexOf('.')
-        val stem = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        while (f.exists()) f = File(dir, "$stem ($n)$ext").also { n++ }
-        return f
+        files.remove(id)?.sink?.discard()
     }
 
     companion object {
         private const val TAG = "AndroScreen"
-
-        fun safeName(name: String): String {
-            val base = name.substringAfterLast('/').substringAfterLast('\\')
-                .map { if (it.isISOControl() || it in "<>:\"/\\|?*") '_' else it }
-                .joinToString("").trim().trimEnd('.', ' ')
-            return if (base.isEmpty() || base == "." || base == "..") "file" else base.take(200)
-        }
     }
 }
 
@@ -132,4 +165,34 @@ fun describe(context: Context, uri: Uri): Pair<String, Long> {
         }
     }
     return name to size
+}
+
+/**
+ * Like [describe], with the size always known: the other side needs it up
+ * front. What the file itself says wins over what its app reports, which
+ * is sometimes the size of another version of a photo.
+ */
+fun describeExactly(context: Context, uri: Uri): Pair<String, Long> {
+    if (uri.scheme == "file") {
+        val f = File(uri.path!!)
+        return f.name to f.length()
+    }
+    val cr = context.contentResolver
+    val (name, listed) = describe(context, uri)
+    val actual = try {
+        cr.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+    } catch (e: java.io.FileNotFoundException) {
+        throw e
+    } catch (e: Exception) {
+        -1L
+    }
+    if (actual >= 0) return name to actual
+    if (listed >= 0) return name to listed
+    // A stream without a size: count it.
+    var n = 0L
+    (cr.openInputStream(uri) ?: throw IOException("$name isn't there any more")).use { s ->
+        val b = ByteArray(256 * 1024)
+        while (true) { val r = s.read(b); if (r < 0) break; n += r }
+    }
+    return name to n
 }

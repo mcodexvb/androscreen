@@ -101,10 +101,22 @@ pub mod msg_type {
     pub const NOTICE: u8 = 0x72;
     /// Both ways, JSON [`super::FileOffer`]: a file transfer starts.
     pub const FILE_OFFER: u8 = 0x73;
-    /// Both ways: id u32 BE, then up to [`super::FILE_CHUNK`] bytes of the file.
+    /// Both ways: id u32 BE, then a piece of the file (up to
+    /// [`super::FILE_CHUNK`] bytes, [`super::FILE_LINK_CHUNK`] on a file link).
     pub const FILE_DATA: u8 = 0x74;
     /// Both ways: id u32 BE, then 1 byte: 1 = complete, 0 = cancelled.
     pub const FILE_END: u8 = 0x75;
+    /// Host -> client, JSON [`super::FilesReady`]: the answer to a
+    /// [`super::Hello`] with `purpose` "files"; the connection now carries
+    /// only files.
+    pub const FILES_READY: u8 = 0x76;
+    /// Both ways, on a file link: id u32 BE, status u8
+    /// ([`super::FileStatus`]), then a UTF-8 reason. The receiver saved the
+    /// file, or won't take (the rest of) it.
+    pub const FILE_ACK: u8 = 0x7B;
+    /// Host -> client, empty: files are waiting on the PC, please open a
+    /// file link (only sent if [`super::Hello::file_link`] is set).
+    pub const OPEN_FILE_LINK: u8 = 0x7C;
     /// Host -> client, JSON [`super::Displays`]: the PC's monitors, in mirror mode.
     pub const DISPLAYS: u8 = 0x77;
     /// Client -> host, 1 byte: mirror this monitor instead (index into DISPLAYS).
@@ -176,6 +188,25 @@ pub struct Hello {
     /// token is useless without the phone itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
+    /// What this connection is for: nothing (the screen) or
+    /// [`PURPOSE_FILES`]. Only paired phones can open a file link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// The phone opens a file link when it gets OPEN_FILE_LINK.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_link: bool,
+}
+
+/// [`Hello::purpose`] of a file link: a second connection next to (or
+/// without) the screen that carries only files, so they go as fast as the
+/// network allows without disturbing the picture.
+pub const PURPOSE_FILES: &str = "files";
+
+/// The host's answer to a file link's [`Hello`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilesReady {
+    /// PC name.
+    pub host_name: String,
 }
 
 /// Outcome of pairing, sent by the host.
@@ -646,6 +677,20 @@ impl KeyCombo {
 
 /// Largest file chunk either side sends in one FILE_DATA message.
 pub const FILE_CHUNK: usize = 128 * 1024;
+/// The same on a file link, where no video waits behind a chunk.
+pub const FILE_LINK_CHUNK: usize = 256 * 1024;
+
+/// What became of a file, from the side that receives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FileStatus {
+    /// Complete and on disk.
+    Saved = 0,
+    /// Refused or not written; the reason says why.
+    Failed = 1,
+    /// The receiving side's user cancelled it.
+    Cancelled = 2,
+}
 
 /// The PC's monitors the phone can switch between.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -767,6 +812,13 @@ pub enum Message {
         id: u32,
         complete: bool,
     },
+    FilesReady(FilesReady),
+    FileAck {
+        id: u32,
+        status: FileStatus,
+        reason: String,
+    },
+    OpenFileLink,
     Displays(Displays),
     SelectDisplay(u8),
     Ink(InkEvent),
@@ -890,6 +942,17 @@ impl Message {
                 p.push(*complete as u8);
                 (FILE_END, p)
             }
+            Message::FilesReady(r) => (
+                FILES_READY,
+                serde_json::to_vec(r).map_err(io::Error::other)?,
+            ),
+            Message::FileAck { id, status, reason } => {
+                let mut p = id.to_be_bytes().to_vec();
+                p.push(*status as u8);
+                p.extend_from_slice(reason.as_bytes());
+                (FILE_ACK, p)
+            }
+            Message::OpenFileLink => (OPEN_FILE_LINK, Vec::new()),
             Message::Error(e) => (ERROR, e.as_bytes().to_vec()),
             Message::Unknown(t) => return Err(invalid(&format!("cannot send unknown type {t}"))),
         })
@@ -1016,6 +1079,22 @@ impl Message {
                     complete: payload[4] == 1,
                 }
             }
+            FILES_READY => Message::FilesReady(serde_json::from_slice(payload).map_err(json_err)?),
+            FILE_ACK => {
+                if payload.len() < 5 {
+                    return Err(invalid("file ack too short"));
+                }
+                Message::FileAck {
+                    id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                    status: match payload[4] {
+                        0 => FileStatus::Saved,
+                        2 => FileStatus::Cancelled,
+                        _ => FileStatus::Failed,
+                    },
+                    reason: String::from_utf8_lossy(&payload[5..]).into_owned(),
+                }
+            }
+            OPEN_FILE_LINK => Message::OpenFileLink,
             ERROR => Message::Error(String::from_utf8_lossy(payload).into_owned()),
             other => Message::Unknown(other),
         })
@@ -1138,6 +1217,8 @@ mod tests {
             max_bitrate_kbps: Some(2000),
             max_fps: None,
             device_key: Some("04ab".into()),
+            purpose: Some(PURPOSE_FILES.into()),
+            file_link: true,
         }));
         roundtrip(Message::PairCommit([1; 32]));
         roundtrip(Message::Mouse(MouseEvent {
@@ -1216,6 +1297,15 @@ mod tests {
             id: 7,
             complete: true,
         });
+        roundtrip(Message::FilesReady(FilesReady {
+            host_name: "PC".into(),
+        }));
+        roundtrip(Message::FileAck {
+            id: 7,
+            status: FileStatus::Failed,
+            reason: "disk full".into(),
+        });
+        roundtrip(Message::OpenFileLink);
         roundtrip(Message::KeyCombo(KeyCombo {
             action: ComboAction::Tap,
             mods: mods::CTRL | mods::SHIFT,

@@ -11,6 +11,7 @@ mod discovery;
 pub mod drivers;
 pub mod encoder;
 mod extend;
+mod filelink;
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
@@ -27,6 +28,7 @@ pub mod server;
 pub mod service;
 pub mod share;
 mod tls;
+pub mod transfers;
 mod tunnel;
 pub mod unlock;
 mod wake;
@@ -118,6 +120,10 @@ pub struct Args {
     /// Refuse files sent from the tablet.
     #[arg(long)]
     pub no_files: bool,
+
+    /// Where files from the tablet go (default: AndroScreen in Downloads).
+    #[arg(long, value_name = "FOLDER")]
+    pub download_dir: Option<std::path::PathBuf>,
 
     /// Don't send the PC's sound to the tablet.
     #[arg(long)]

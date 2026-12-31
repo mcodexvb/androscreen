@@ -43,6 +43,18 @@ object Protocol {
     const val FILE_DATA: Int = 0x74
     const val FILE_END: Int = 0x75
     const val FILE_CHUNK = 128 * 1024
+    /** PC -> tablet, JSON {host_name}: this connection now carries only files (see [FileLink]). */
+    const val FILES_READY: Int = 0x76
+    /** Both ways, on a file link: id i32, status u8 ([FILE_SAVED]…), then a UTF-8 reason. */
+    const val FILE_ACK: Int = 0x7B
+    /** PC -> tablet, empty: files are waiting on the PC, please open a file link. */
+    const val OPEN_FILE_LINK: Int = 0x7C
+    const val FILE_LINK_CHUNK = 256 * 1024
+    const val FILE_SAVED = 0
+    const val FILE_FAILED = 1
+    const val FILE_CANCELLED = 2
+    /** HELLO "purpose" of a file link. */
+    const val PURPOSE_FILES = "files"
     const val DISPLAYS: Int = 0x77
     const val SELECT_DISPLAY: Int = 0x78
     const val INK: Int = 0x79
@@ -233,7 +245,9 @@ object Protocol {
         val maxFps: Int? = null,
     )
 
-    fun hello(info: HelloInfo, token: String?, pair: Boolean, deviceKey: String? = null): ByteArray {
+    fun hello(
+        info: HelloInfo, token: String?, pair: Boolean, deviceKey: String? = null, purpose: String? = null,
+    ): ByteArray {
         val o = org.json.JSONObject()
             .put("protocol_version", VERSION)
             .put("device_name", info.deviceName)
@@ -245,6 +259,8 @@ object Protocol {
         info.maxBitrateKbps?.let { o.put("max_bitrate_kbps", it) }
         info.maxFps?.let { o.put("max_fps", it) }
         if (deviceKey != null) o.put("device_key", deviceKey)
+        // A screen connection says that we open a file link when asked.
+        if (purpose != null) o.put("purpose", purpose) else o.put("file_link", true)
         return o.toString().toByteArray(Charsets.UTF_8)
     }
 

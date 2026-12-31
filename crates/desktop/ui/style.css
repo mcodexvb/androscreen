@@ -153,3 +153,20 @@ pre#log { margin: 0; font: 12px/1.55 "Cascadia Mono", Consolas, monospace; backg
   border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
   background: color-mix(in srgb, var(--warn) 10%, transparent); }
 .notice span { flex: 1 1 260px; }
+
+/* Files */
+.list-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.list-head h3 { flex: 1; margin: 0; }
+.list-head button { padding: 5px 12px; font-size: 13px; }
+.transfers { list-style: none; margin: 0; padding: 0; }
+.transfers li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.transfers .way { width: 28px; height: 28px; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+  display: grid; place-items: center; font-weight: 600; flex: none; }
+.transfers .file-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfers .file-detail { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.transfers .failed .file-detail { color: var(--bad); }
+.transfers li button { padding: 5px 12px; font-size: 13px; flex: none; }
+.transfers progress { appearance: none; display: block; width: 100%; height: 6px; margin: 5px 0 3px; border: none;
+  border-radius: 3px; overflow: hidden; background: var(--line); }
+.transfers progress::-webkit-progress-bar { background: var(--line); }
+.transfers progress::-webkit-progress-value { background: var(--accent); border-radius: 3px; }

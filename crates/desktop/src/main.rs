@@ -12,7 +12,8 @@ mod settings;
 use androscreen_host::approve::Approver;
 use androscreen_host::identity::{config_dir, Identity, PairedDevices};
 use androscreen_host::server::Host;
-use androscreen_host::service::{Event, Observer, Service};
+use androscreen_host::service::{Event, FileTarget, Observer, Service};
+use androscreen_host::transfers::Transfer;
 use androscreen_host::{adb, list_displays, server_config, Args, TlsServerConfig};
 use approver::{GuiApprover, PairingRequest};
 use clap::Parser;
@@ -65,6 +66,8 @@ struct App {
     service: Mutex<Option<Service>>,
     status: Mutex<Status>,
     toggle_item: Mutex<Option<MenuItem<Wry>>>,
+    /// The tablet picked on the Files page (None: the first one ready).
+    file_target: Mutex<Option<u64>>,
 }
 
 #[derive(Serialize)]
@@ -217,6 +220,13 @@ struct StatusObserver(AppHandle);
 impl Observer for StatusObserver {
     fn event(&self, event: Event) {
         let app = &self.0;
+        if event == Event::Transfers {
+            // Several times a second while files move, and sometimes from
+            // inside `Service::send_files`: only tell the window, which
+            // fetches the list with `get_files`.
+            let _ = app.emit("transfers", ());
+            return;
+        }
         let state = app.state::<App>();
         {
             let mut s = state.status.lock().unwrap();
@@ -225,7 +235,7 @@ impl Observer for StatusObserver {
                     s.listening = true;
                     s.port = port;
                 }
-                Event::Pairing { .. } => {}
+                Event::Pairing { .. } | Event::Transfers => {}
                 Event::Connected {
                     device,
                     width,
@@ -476,7 +486,92 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends files to the connected phone.
+/// What the Files page shows.
+#[derive(Serialize)]
+struct FilesView {
+    /// Tablets that can take files now; the first is the default.
+    targets: Vec<FileTarget>,
+    /// The one files go to.
+    target: Option<u64>,
+    /// Newest first.
+    transfers: Vec<Transfer>,
+}
+
+// Async like get_state: sending holds the service for a moment.
+#[tauri::command]
+async fn get_files(state: State<'_, App>) -> Result<FilesView, String> {
+    let (targets, mut transfers) = match state.service.lock().unwrap().as_ref() {
+        Some(s) => (s.file_targets(), s.transfers().list()),
+        None => Default::default(),
+    };
+    transfers.reverse();
+    let mut chosen = state.file_target.lock().unwrap();
+    if chosen.is_some_and(|c| !targets.iter().any(|t| t.id == c)) {
+        *chosen = None;
+    }
+    Ok(FilesView {
+        target: chosen.or(targets.first().map(|t| t.id)),
+        targets,
+        transfers,
+    })
+}
+
+#[tauri::command]
+fn choose_file_target(state: State<'_, App>, id: u64) {
+    *state.file_target.lock().unwrap() = Some(id);
+}
+
+/// Cancels one file, or all of them.
+#[tauri::command]
+async fn cancel_transfer(state: State<'_, App>, id: Option<u64>) -> Result<(), String> {
+    let transfers = state
+        .service
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.transfers());
+    if let Some(t) = transfers {
+        match id {
+            Some(id) => t.cancel(id),
+            None => t.cancel_all(),
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_transfers(state: State<'_, App>) -> Result<(), String> {
+    let transfers = state
+        .service
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.transfers());
+    if let Some(t) = transfers {
+        t.clear_finished();
+    }
+    Ok(())
+}
+
+/// Opens the folder where files from the tablet are saved. Never opens a
+/// received file itself.
+#[tauri::command]
+async fn open_received_folder() -> Result<(), String> {
+    let dir = androscreen_host::share::download_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("could not open {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+/// Sends files to the tablet chosen on the Files page.
 fn send_files(app: &AppHandle, paths: Vec<PathBuf>) -> Result<String, String> {
     if paths.is_empty() {
         return Ok(String::new());
@@ -487,11 +582,12 @@ fn send_files(app: &AppHandle, paths: Vec<PathBuf>) -> Result<String, String> {
         return Err("Sharing is off.".into());
     };
     let n = paths.len();
-    s.send_files(paths).map_err(|e| e.to_string())?;
+    let target = *state.file_target.lock().unwrap();
+    let device = s.send_files(paths, target).map_err(|e| e.to_string())?;
     Ok(if n == 1 {
-        "Sending 1 file. It goes to Downloads/AndroScreen on the phone.".into()
+        format!("Sending 1 file to {device}. It goes to Downloads/AndroScreen there.")
     } else {
-        format!("Sending {n} files. They go to Downloads/AndroScreen on the phone.")
+        format!("Sending {n} files to {device}. They go to Downloads/AndroScreen there.")
     })
 }
 
@@ -1021,7 +1117,12 @@ fn main() {
             remove_unlock,
             open_download,
             install_display_driver,
-            pick_and_send_files
+            pick_and_send_files,
+            get_files,
+            choose_file_target,
+            cancel_transfer,
+            clear_transfers,
+            open_received_folder
         ])
         .setup(move |app| {
             let dir = setup_dir;
@@ -1050,6 +1151,7 @@ fn main() {
                 service: Mutex::new(None),
                 status: Mutex::new(Status::default()),
                 toggle_item: Mutex::new(None),
+                file_target: Mutex::new(None),
             });
             build_tray(app.handle())?;
             if share_now {
@@ -1094,6 +1196,7 @@ fn main() {
                 // Files dropped on the window go to the phone.
                 tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                     let result = send_files(window.app_handle(), paths.clone());
+                    // The window switches to the Files page to show it.
                     let _ = window.emit("send-result", result.unwrap_or_else(|e| e));
                 }
                 _ => {}

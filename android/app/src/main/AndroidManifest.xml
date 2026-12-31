@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Required (with the above) for a "connected device" foreground service; granted automatically. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Keeps the Wi-Fi at full speed while files move and the screen is off. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The connection notification with its Disconnect button. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Only used when you turn on "Camera to PC" / "Mic to PC"; asked for at that moment. -->
@@ -42,6 +44,27 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- "AndroScreen" in the Share menu of other apps. -->
+        <activity
+            android:name=".ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_label"
+            android:taskAffinity=""
+            android:theme="@style/ShareDialog">
+            <intent-filter android:label="@string/share_label">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".TransferService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <service
             android:name=".ConnectionService"
